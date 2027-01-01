@@ -620,3 +620,97 @@ fn google_freebusy_blocks_overlapping_60m_slots_on_jan_04() {
     }"#;
     assert!(rustcal::providers::parse_google_freebusy_response(err_json).is_err());
 }
+
+#[test]
+fn ics_rrule_expands_weekly_dst_exdate_recurrence_id_and_monthly_byday() {
+    let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+PRODID:-//Google Inc//Google Calendar 70.9054//EN\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-sync@google.com\r\n\
+DTSTART;TZID=Europe/Belgrade:20261020T093000\r\n\
+DTEND;TZID=Europe/Belgrade:20261020T103000\r\n\
+RRULE:FREQ=WEEKLY;BYDAY=TU\r\n\
+EXDATE;TZID=Europe/Belgrade:20270112T093000\r\n\
+SUMMARY:Weekly Sync\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-sync@google.com\r\n\
+RECURRENCE-ID;TZID=Europe/Belgrade:20270119T093000\r\n\
+DTSTART;TZID=Europe/Belgrade:20270119T150000\r\n\
+DTEND;TZID=Europe/Belgrade:20270119T160000\r\n\
+STATUS:CONFIRMED\r\n\
+SUMMARY:Weekly Sync (Moved)\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-sync@google.com\r\n\
+RECURRENCE-ID;TZID=Europe/Belgrade:20270126T093000\r\n\
+DTSTART;TZID=Europe/Belgrade:20270126T093000\r\n\
+DTEND;TZID=Europe/Belgrade:20270126T103000\r\n\
+STATUS:CANCELLED\r\n\
+SUMMARY:Weekly Sync (Cancelled)\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:monthly-review@google.com\r\n\
+DTSTART;TZID=Europe/Belgrade:20270129T140000\r\n\
+DURATION:PT1H\r\n\
+RRULE:FREQ=MONTHLY;BYDAY=-1FR;COUNT=2\r\n\
+SUMMARY:Monthly Review\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+    let intervals = rustcal::ics::parse_busy_intervals_window(
+        ics,
+        parse_tz("Europe/Belgrade"),
+        Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2027, 4, 5, 0, 0, 0).unwrap(),
+    );
+
+    // 1. DST wall-clock preservation: 09:30 Belgrade in winter (CET, UTC+1) = 08:30Z..09:30Z
+    let jan_05 = (
+        Utc.with_ymd_and_hms(2027, 1, 5, 8, 30, 0).unwrap(),
+        Utc.with_ymd_and_hms(2027, 1, 5, 9, 30, 0).unwrap(),
+    );
+    assert!(
+        intervals.contains(&jan_05),
+        "Expected 2027-01-05 08:30Z..09:30Z in {intervals:?}"
+    );
+    // Must not drift to summer UTC+2 (07:30Z)
+    let jan_05_drifted = (
+        Utc.with_ymd_and_hms(2027, 1, 5, 7, 30, 0).unwrap(),
+        Utc.with_ymd_and_hms(2027, 1, 5, 8, 30, 0).unwrap(),
+    );
+    assert!(!intervals.contains(&jan_05_drifted));
+
+    // 2. EXDATE excludes 2027-01-12
+    let jan_12_start = Utc.with_ymd_and_hms(2027, 1, 12, 8, 30, 0).unwrap();
+    assert!(!intervals.iter().any(|(s, _)| *s == jan_12_start));
+
+    // 3. RECURRENCE-ID moves 2027-01-19 from 09:30 (08:30Z) to 15:00 (14:00Z..15:00Z)
+    let jan_19_old = Utc.with_ymd_and_hms(2027, 1, 19, 8, 30, 0).unwrap();
+    let jan_19_moved = (
+        Utc.with_ymd_and_hms(2027, 1, 19, 14, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2027, 1, 19, 15, 0, 0).unwrap(),
+    );
+    assert!(!intervals.iter().any(|(s, _)| *s == jan_19_old));
+    assert!(intervals.contains(&jan_19_moved));
+
+    // 4. RECURRENCE-ID with STATUS:CANCELLED frees 2027-01-26
+    let jan_26_start = Utc.with_ymd_and_hms(2027, 1, 26, 8, 30, 0).unwrap();
+    assert!(!intervals.iter().any(|(s, _)| *s == jan_26_start));
+
+    // 5. Monthly BYDAY=-1FR with DURATION:PT1H and COUNT=2 emits Jan 29 and Feb 26 only
+    let jan_29 = (
+        Utc.with_ymd_and_hms(2027, 1, 29, 13, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2027, 1, 29, 14, 0, 0).unwrap(),
+    );
+    let feb_26 = (
+        Utc.with_ymd_and_hms(2027, 2, 26, 13, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2027, 2, 26, 14, 0, 0).unwrap(),
+    );
+    let mar_26_start = Utc.with_ymd_and_hms(2027, 3, 26, 13, 0, 0).unwrap();
+    assert!(intervals.contains(&jan_29));
+    assert!(intervals.contains(&feb_26));
+    assert!(!intervals.iter().any(|(s, _)| *s == mar_26_start));
+}
