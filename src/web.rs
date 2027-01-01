@@ -965,7 +965,6 @@ struct MeetingTypeRowVm {
     location_label: String,
     description: String,
     active: bool,
-    short_url: String,
     full_url: String,
 }
 
@@ -1060,7 +1059,6 @@ async fn admin_bookings_page(
         .into_iter()
         .map(|m| MeetingTypeRowVm {
             id: m.id,
-            short_url: format!("{host_domain}/{}", m.slug),
             full_url: format!("{base}/{}", m.slug),
             slug: m.slug,
             title: m.title,
@@ -1308,7 +1306,6 @@ struct AdminCalendarsTemplate {
     flash: String,
     flash_error: String,
     active_tab: String, // "quick" | "google"
-    is_advanced: bool,
     ics_busy_url: String,
     ics_connected: bool,
     ics_cached_count: i64,
@@ -1328,8 +1325,6 @@ struct AdminCalendarsTemplate {
     google_client_id: String,
     has_google_secret: bool,
     google_calendar_id: String,
-    google_write_sync: bool,
-    google_auto_meet: bool,
     agent_oauth_prompt: String,
     unsynced_count: usize,
     buffer_minutes: i64,
@@ -1430,7 +1425,6 @@ async fn admin_calendars_page(
         flash: q.flash.unwrap_or_default(),
         flash_error: q.err.unwrap_or_default(),
         active_tab,
-        is_advanced,
         ics_connected: !settings.ics_busy_url.trim().is_empty(),
         ics_busy_url: settings.ics_busy_url,
         ics_cached_count,
@@ -1451,8 +1445,6 @@ async fn admin_calendars_page(
         google_client_id: settings.google_client_id,
         has_google_secret: !settings.google_client_secret.is_empty(),
         google_calendar_id: settings.google_calendar_id,
-        google_write_sync: settings.google_write_sync,
-        google_auto_meet: settings.google_auto_meet,
         agent_oauth_prompt,
         unsynced_count,
         buffer_minutes: settings.buffer_minutes,
