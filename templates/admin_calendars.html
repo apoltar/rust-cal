@@ -127,7 +127,7 @@
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
             <a class="btn btn-primary" href="/admin/google/connect">Sign in with Google</a>
             {% if google_connected %}
-            <span class="badge badge-success">{{ google_account_email }} · Connected · Auto-creating unique Google Meet links</span>
+            <span class="badge badge-success">{{ google_account_email }} · Connected · {{ google_cached_count }} busy events synced · Auto-creating unique Google Meet links</span>
             {% else if google_creds_saved %}
             <span class="badge badge-warning">Credentials saved · Ready to sign in</span>
             {% else %}
@@ -136,9 +136,14 @@
           </div>
 
           {% if google_connected %}
-          <form method="post" action="/admin/calendars/sync-existing" style="margin: 0;">
-            <button type="submit" class="btn btn-sm">Sync {{ unsynced_count }} existing SQLite bookings</button>
-          </form>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <form method="post" action="/admin/calendars/google-refresh" style="margin: 0;">
+              <button type="submit" class="btn btn-sm">Refresh Busy Times</button>
+            </form>
+            <form method="post" action="/admin/calendars/sync-existing" style="margin: 0;">
+              <button type="submit" class="btn btn-sm">Sync {{ unsynced_count }} existing SQLite bookings</button>
+            </form>
+          </div>
           {% endif %}
         </div>
       </div>

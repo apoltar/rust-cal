@@ -515,3 +515,108 @@ fn inline_edit_meeting_type_renames_slug_in_place_and_migrates_links() {
     let migrated_link = db.get_burn_link_by_token(&link.token).unwrap().unwrap();
     assert_eq!(migrated_link.meeting_slug, "60m");
 }
+
+#[test]
+fn google_freebusy_blocks_overlapping_60m_slots_on_jan_04() {
+    let mut db = Database::open_in_memory().expect("db");
+    db.set_calendar_mode("advanced").expect("advanced mode");
+    let settings = db.get_settings().expect("settings");
+    let rules = db.list_availability_rules().expect("rules");
+
+    // 10:30–12:30 Europe/Belgrade (UTC+1 in January) = 09:30–11:30 UTC
+    let freebusy_json = r#"{
+        "kind": "calendar#freeBusy",
+        "timeMin": "2027-01-01T00:00:00Z",
+        "timeMax": "2027-03-01T00:00:00Z",
+        "calendars": {
+            "primary": {
+                "busy": [
+                    {
+                        "start": "2027-01-04T09:30:00Z",
+                        "end": "2027-01-04T11:30:00Z"
+                    }
+                ]
+            }
+        }
+    }"#;
+
+    let intervals = rustcal::providers::parse_google_freebusy_response(freebusy_json)
+        .expect("parse valid freeBusy response");
+    assert_eq!(intervals.len(), 1);
+
+    db.replace_google_cache(&intervals)
+        .expect("replace google cache");
+    assert_eq!(db.count_google_cached_blocks().unwrap(), 1);
+
+    let now = Utc.with_ymd_and_hms(2027, 1, 1, 12, 0, 0).unwrap();
+    let busy_blocks = db
+        .list_busy_blocks_in_range(now - Duration::days(1), now + Duration::days(30))
+        .expect("list busy blocks");
+    assert_eq!(busy_blocks.len(), 1);
+
+    let tz = parse_tz("Europe/Belgrade");
+    let jan_04 = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
+    let slots = compute_slots_for_date(
+        jan_04,
+        tz,
+        tz,
+        &rules,
+        &[],
+        &busy_blocks,
+        60,
+        settings.buffer_minutes,
+        settings.daily_cap,
+        false,
+        now,
+        None,
+    );
+
+    let labels: Vec<&str> = slots.iter().map(|s| s.guest_label.as_str()).collect();
+    // 09:30–10:30 ends right when busy starts at 10:30, and 12:30–13:30 starts right when busy ends
+    assert!(labels.contains(&"09:30"), "09:30 should stay available: {labels:?}");
+    assert!(labels.contains(&"12:30"), "12:30 should stay available: {labels:?}");
+    for blocked in ["10:00", "10:30", "11:00", "11:30", "12:00"] {
+        assert!(
+            !labels.contains(&blocked),
+            "{blocked} must be blocked by 10:30-12:30 Google event: {labels:?}"
+        );
+    }
+
+    // Atomic booking inside busy window must also be rejected in advanced mode
+    let conflict = db.create_booking_atomic(
+        NewBookingRequest {
+            meeting_slug: "60".to_string(),
+            guest_name: "Guest".to_string(),
+            guest_email: "guest@example.com".to_string(),
+            guest_timezone: "Europe/Belgrade".to_string(),
+            topic: String::new(),
+            start_utc: Utc.with_ymd_and_hms(2027, 1, 4, 10, 0, 0).unwrap(),
+            end_utc: Utc.with_ymd_and_hms(2027, 1, 4, 11, 0, 0).unwrap(),
+            video_url: "https://meet.jit.si/test".to_string(),
+            sync_adapter: "google_oauth".to_string(),
+            google_event_id: None,
+            burn_link_token: None,
+        },
+        settings.buffer_minutes,
+        settings.daily_cap,
+    );
+    assert!(matches!(conflict, Err(BookingError::SlotUnavailable(_))));
+
+    // Switching back to simple mode must ignore stale google_cache blocks
+    db.set_calendar_mode("simple").expect("simple mode");
+    let simple_blocks = db
+        .list_busy_blocks_in_range(now - Duration::days(1), now + Duration::days(30))
+        .expect("simple mode blocks");
+    assert!(simple_blocks.is_empty());
+
+    // Error response inside calendars.primary.errors must return Err
+    let err_json = r#"{
+        "calendars": {
+            "primary": {
+                "errors": [{ "domain": "global", "reason": "notFound" }],
+                "busy": []
+            }
+        }
+    }"#;
+    assert!(rustcal::providers::parse_google_freebusy_response(err_json).is_err());
+}

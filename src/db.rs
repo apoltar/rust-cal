@@ -673,6 +673,14 @@ impl Database {
         )
     }
 
+    pub fn count_google_cached_blocks(&self) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM busy_blocks WHERE source = 'google_cache'",
+            [],
+            |r| r.get(0),
+        )
+    }
+
     pub fn save_google_oauth_tokens(
         &self,
         refresh_token: &str,
@@ -1034,28 +1042,59 @@ impl Database {
         Ok(())
     }
 
+    pub fn replace_google_cache(
+        &mut self,
+        blocks: &[(DateTime<Utc>, DateTime<Utc>)],
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM busy_blocks WHERE source = 'google_cache'", [])?;
+        for (start, end) in blocks {
+            tx.execute(
+                "INSERT INTO busy_blocks (source, title, start_utc, end_utc) VALUES ('google_cache', 'Google Calendar', ?1, ?2)",
+                params![start.to_rfc3339(), end.to_rfc3339()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_busy_blocks_in_range(
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> rusqlite::Result<Vec<BusyBlock>> {
+        let mode: String = self
+            .conn
+            .query_row("SELECT calendar_mode FROM settings WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or_else(|_| "simple".to_string());
+        let external_source = if mode == "advanced" {
+            "google_cache"
+        } else {
+            "ics_cache"
+        };
         let mut stmt = self.conn.prepare(
             "SELECT id, source, title, start_utc, end_utc
              FROM busy_blocks
              WHERE end_utc > ?1 AND start_utc < ?2
+               AND source IN ('focus', ?3)
              ORDER BY start_utc ASC",
         )?;
-        let rows = stmt.query_map(params![start.to_rfc3339(), end.to_rfc3339()], |r| {
-            let s: String = r.get(3)?;
-            let e: String = r.get(4)?;
-            Ok(BusyBlock {
-                id: r.get(0)?,
-                source: r.get(1)?,
-                title: r.get(2)?,
-                start_utc: parse_utc(&s),
-                end_utc: parse_utc(&e),
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![start.to_rfc3339(), end.to_rfc3339(), external_source],
+            |r| {
+                let s: String = r.get(3)?;
+                let e: String = r.get(4)?;
+                Ok(BusyBlock {
+                    id: r.get(0)?,
+                    source: r.get(1)?,
+                    title: r.get(2)?,
+                    start_utc: parse_utc(&s),
+                    end_utc: parse_utc(&e),
+                })
+            },
+        )?;
         rows.collect()
     }
 
@@ -1185,11 +1224,22 @@ impl Database {
             ));
         }
 
-        // 3. Check overlapping busy blocks
+        // 3. Check overlapping busy blocks for active calendar mode
+        let mode: String = tx
+            .query_row("SELECT calendar_mode FROM settings WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or_else(|_| "simple".to_string());
+        let external_source = if mode == "advanced" {
+            "google_cache"
+        } else {
+            "ics_cache"
+        };
         let busy_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM busy_blocks
-             WHERE end_utc > ?1 AND start_utc < ?2",
-            params![req.start_utc.to_rfc3339(), req.end_utc.to_rfc3339()],
+             WHERE end_utc > ?1 AND start_utc < ?2
+               AND source IN ('focus', ?3)",
+            params![req.start_utc.to_rfc3339(), req.end_utc.to_rfc3339(), external_source],
             |r| r.get(0),
         )?;
         if busy_count > 0 {
@@ -1305,6 +1355,29 @@ impl Database {
         if overlap_count > 0 {
             return Err(BookingError::SlotUnavailable(
                 "Target time slot overlaps another booking".to_string(),
+            ));
+        }
+
+        let mode: String = tx
+            .query_row("SELECT calendar_mode FROM settings WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or_else(|_| "simple".to_string());
+        let external_source = if mode == "advanced" {
+            "google_cache"
+        } else {
+            "ics_cache"
+        };
+        let busy_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM busy_blocks
+             WHERE end_utc > ?1 AND start_utc < ?2
+               AND source IN ('focus', ?3)",
+            params![new_start.to_rfc3339(), new_end.to_rfc3339(), external_source],
+            |r| r.get(0),
+        )?;
+        if busy_count > 0 {
+            return Err(BookingError::SlotUnavailable(
+                "Host is busy during this interval".to_string(),
             ));
         }
 

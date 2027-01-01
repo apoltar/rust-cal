@@ -1,5 +1,7 @@
+use std::time::Instant;
+
 use base64_mini::encode_base64;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde_json::json;
@@ -115,10 +117,183 @@ pub async fn refresh_ics_busy_cache(state: &AppState) -> Result<usize, String> {
     let tz = parse_tz(&settings.host_timezone);
     let intervals = parse_busy_intervals(&body, tz);
     let count = intervals.len();
-    let mut db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
-    db.replace_ics_cache(&intervals)
-        .map_err(|e| e.to_string())?;
+    {
+        let mut db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
+        db.replace_ics_cache(&intervals)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Ok(mut guard) = state.last_external_sync.lock() {
+        *guard = Some(Instant::now());
+    }
     Ok(count)
+}
+
+/// Parses a Google Calendar `freeBusy` JSON response into UTC `(start, end)` intervals.
+/// Returns an error if Google reported per-calendar errors inside `calendars.<id>.errors`.
+pub fn parse_google_freebusy_response(
+    body: &str,
+) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, String> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let calendars = v
+        .get("calendars")
+        .and_then(|c| c.as_object())
+        .ok_or_else(|| "Google freeBusy response missing 'calendars' object".to_string())?;
+
+    let mut blocks = Vec::new();
+    for (cal_id, cal_val) in calendars {
+        if let Some(errors) = cal_val.get("errors").and_then(|e| e.as_array()) {
+            if !errors.is_empty() {
+                let reasons: Vec<String> = errors
+                    .iter()
+                    .map(|err| {
+                        err.get("reason")
+                            .and_then(|r| r.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| err.to_string())
+                    })
+                    .collect();
+                return Err(format!(
+                    "Google freeBusy error for calendar '{cal_id}': {}",
+                    reasons.join(", ")
+                ));
+            }
+        }
+        if let Some(busy_arr) = cal_val.get("busy").and_then(|b| b.as_array()) {
+            for item in busy_arr {
+                let Some(start_s) = item.get("start").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                let Some(end_s) = item.get("end").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                if let (Ok(s), Ok(e)) = (
+                    DateTime::parse_from_rfc3339(start_s),
+                    DateTime::parse_from_rfc3339(end_s),
+                ) {
+                    let s_utc = s.with_timezone(&Utc);
+                    let e_utc = e.with_timezone(&Utc);
+                    if e_utc > s_utc {
+                        blocks.push((s_utc, e_utc));
+                    }
+                }
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+/// Refreshes busy intervals from Google Calendar `freeBusy` API into SQLite `busy_blocks` (`google_cache`).
+/// Queries two 60-day windows (`[now-1d, now+59d]` and `[now+59d, now+119d]`) to stay safely within Google's 90-day span limit.
+pub async fn refresh_google_busy_cache(state: &AppState) -> Result<usize, String> {
+    let settings = {
+        let db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
+        db.get_settings().map_err(|e| e.to_string())?
+    };
+
+    if settings.google_refresh_token.trim().is_empty()
+        || settings.google_client_id.trim().is_empty()
+        || settings.google_client_secret.trim().is_empty()
+    {
+        return Ok(0);
+    }
+
+    let access_token = refresh_google_access_token(state, &settings).await?;
+    let calendar_id = if settings.google_calendar_id.trim().is_empty() {
+        "primary"
+    } else {
+        settings.google_calendar_id.trim()
+    };
+
+    let now = Utc::now();
+    let windows = [
+        (now - Duration::days(1), now + Duration::days(59)),
+        (now + Duration::days(59), now + Duration::days(119)),
+    ];
+
+    let mut all_blocks = Vec::new();
+    for (w_start, w_end) in windows {
+        let payload = json!({
+            "timeMin": w_start.to_rfc3339(),
+            "timeMax": w_end.to_rfc3339(),
+            "items": [{ "id": calendar_id }]
+        });
+        let (status, body, host) = state
+            .outbound
+            .post_json(
+                "https://www.googleapis.com/calendar/v3/freeBusy",
+                &settings,
+                Some(&access_token),
+                &payload,
+                "google_calendar_freebusy",
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_outbound_audit(&host, "google_calendar_freebusy", true, status);
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("Google freeBusy failed ({status}): {body}"));
+        }
+        let mut parsed = parse_google_freebusy_response(&body)?;
+        all_blocks.append(&mut parsed);
+    }
+
+    all_blocks.sort_unstable();
+    all_blocks.dedup();
+    let count = all_blocks.len();
+
+    {
+        let mut db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
+        db.replace_google_cache(&all_blocks)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Ok(mut guard) = state.last_external_sync.lock() {
+        *guard = Some(Instant::now());
+    }
+    Ok(count)
+}
+
+/// Ensures external calendar busy blocks (`google_cache` in Advanced Mode or `ics_cache` in Simple Mode)
+/// are refreshed if older than `max_age`. Fails soft on network hiccups, falling back to cached SQLite blocks.
+pub async fn ensure_external_busy_fresh(state: &AppState, max_age: std::time::Duration) {
+    if !max_age.is_zero() {
+        if let Ok(guard) = state.last_external_sync.lock() {
+            if let Some(last) = *guard {
+                if last.elapsed() < max_age {
+                    return;
+                }
+            }
+        }
+    }
+
+    let sync_target = state.db.lock().ok().and_then(|db| {
+        let s = db.get_settings().ok()?;
+        if s.calendar_mode == "advanced"
+            && !s.google_refresh_token.trim().is_empty()
+            && !s.google_client_id.trim().is_empty()
+            && !s.google_client_secret.trim().is_empty()
+        {
+            Some("google")
+        } else if s.calendar_mode == "simple" && !s.ics_busy_url.trim().is_empty() {
+            Some("ics")
+        } else {
+            None
+        }
+    });
+
+    match sync_target {
+        Some("google") => {
+            if let Err(err) = refresh_google_busy_cache(state).await {
+                eprintln!("[rustcal] google freeBusy sync warning: {err}");
+            }
+        }
+        Some("ics") => {
+            if let Err(err) = refresh_ics_busy_cache(state).await {
+                eprintln!("[rustcal] ics busy sync warning: {err}");
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Resolves recipient emails (guest + effective owner email, falling back to connected Google account email).

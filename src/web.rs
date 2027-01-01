@@ -16,7 +16,8 @@ use crate::ics::{generate_booking_ics, google_calendar_template_url};
 use crate::mcp::{handle_jsonrpc, parse_scopes};
 use crate::outbound::OutboundClient;
 use crate::providers::{
-    dispatch_notifications, exchange_google_code, google_oauth_authorize_url, provision_meeting,
+    dispatch_notifications, ensure_external_busy_fresh, exchange_google_code,
+    google_oauth_authorize_url, provision_meeting, refresh_google_busy_cache,
     refresh_ics_busy_cache, sync_existing_bookings_to_google,
 };
 use crate::slots::{build_month_grid, common_timezones, parse_tz, prev_next_month};
@@ -60,6 +61,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/calendars/notifications", post(admin_save_notifications))
         .route("/admin/calendars/simple", post(admin_save_simple))
         .route("/admin/calendars/advanced", post(admin_save_advanced))
+        .route("/admin/calendars/google-refresh", post(admin_refresh_google_busy))
         .route("/admin/calendars/sync-existing", post(admin_sync_existing))
         .route("/admin/availability", post(admin_save_availability))
         .route("/admin/google/connect", get(admin_google_connect))
@@ -398,6 +400,8 @@ async fn guest_booking_page(
     Path(slug): Path<String>,
     Query(q): Query<GuestBookingQuery>,
 ) -> Response {
+    ensure_external_busy_fresh(&state, std::time::Duration::from_secs(60)).await;
+
     let (settings, meeting, rules, bookings, busy_blocks, burn_link, reschedule_booking) = {
         let db = match state.db.lock() {
             Ok(d) => d,
@@ -672,6 +676,8 @@ async fn guest_book_submit(
     Path(slug): Path<String>,
     Form(form): Form<BookForm>,
 ) -> Response {
+    ensure_external_busy_fresh(&state, std::time::Duration::ZERO).await;
+
     let start_utc = match DateTime::parse_from_rfc3339(form.slot.trim()) {
         Ok(dt) => dt.with_timezone(&Utc),
         Err(_) => {
@@ -1376,6 +1382,7 @@ struct AdminCalendarsTemplate {
     google_connected: bool,
     google_creds_saved: bool,
     google_account_email: String,
+    google_cached_count: i64,
     google_client_id: String,
     has_google_secret: bool,
     google_calendar_id: String,
@@ -1394,7 +1401,7 @@ async fn admin_calendars_page(
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
-    let (settings, rules, unsynced_count, ics_cached_count) = {
+    let (settings, rules, unsynced_count, ics_cached_count, google_cached_count) = {
         let db = match state.db.lock() {
             Ok(d) => d,
             Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
@@ -1406,6 +1413,7 @@ async fn admin_calendars_page(
                 .map(|v| v.len())
                 .unwrap_or(0),
             db.count_ics_cached_blocks().unwrap_or(0),
+            db.count_google_cached_blocks().unwrap_or(0),
         )
     };
 
@@ -1497,6 +1505,7 @@ async fn admin_calendars_page(
         google_creds_saved: !settings.google_client_id.is_empty()
             && !settings.google_client_secret.is_empty(),
         google_account_email: settings.google_account_email,
+        google_cached_count,
         google_client_id: settings.google_client_id,
         has_google_secret: !settings.google_client_secret.is_empty(),
         google_calendar_id: settings.google_calendar_id,
@@ -1746,12 +1755,42 @@ async fn admin_google_callback(
             if let Ok(db) = state.db.lock() {
                 let _ = db.save_google_oauth_tokens(&refresh, &email);
             }
-            Redirect::to("/admin/calendars?flash=Google+Calendar+connected+and+Advanced+Mode+activated.")
-                .into_response()
+            let sync_note = match refresh_google_busy_cache(&state).await {
+                Ok(n) => format!("Google Calendar connected and synced {n} busy events."),
+                Err(_) => "Google Calendar connected and Advanced Mode activated.".to_string(),
+            };
+            Redirect::to(&format!(
+                "/admin/calendars?tab=google&flash={}",
+                urlencoding::encode(&sync_note)
+            ))
+            .into_response()
         }
         Err(err) => Redirect::to(&format!(
             "/admin/calendars?flash={}",
             urlencoding::encode(&err)
+        ))
+        .into_response(),
+    }
+}
+
+async fn admin_refresh_google_busy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    match refresh_google_busy_cache(&state).await {
+        Ok(count) => Redirect::to(&format!(
+            "/admin/calendars?tab=google&flash={}",
+            urlencoding::encode(&format!(
+                "Synced {count} busy events from Google Calendar."
+            ))
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?tab=google&err={}",
+            urlencoding::encode(&format!("Google Calendar busy sync failed: {err}"))
         ))
         .into_response(),
     }
