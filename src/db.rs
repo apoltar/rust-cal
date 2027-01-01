@@ -606,6 +606,73 @@ impl Database {
         Ok(())
     }
 
+    pub fn save_quick_connect_ics(&self, ics_busy_url: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE settings SET ics_busy_url = ?1, calendar_mode = 'simple' WHERE id = 1",
+            params![ics_busy_url.trim()],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_video_mode(
+        &self,
+        simple_video_mode: &str,
+        static_video_url: &str,
+    ) -> rusqlite::Result<()> {
+        let mode = if simple_video_mode == "static" {
+            "static"
+        } else {
+            "jitsi"
+        };
+        self.conn.execute(
+            "UPDATE settings SET simple_video_mode = ?1, static_video_url = ?2 WHERE id = 1",
+            params![mode, static_video_url.trim()],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_notification_channels(
+        &self,
+        host_email: &str,
+        resend_api_key: &str,
+        smtp_url: &str,
+        smtp_from: &str,
+        telegram_bot_token: &str,
+        telegram_chat_id: &str,
+        telegram_enabled: bool,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE settings
+             SET host_email = CASE WHEN ?1 != '' THEN ?1 ELSE host_email END,
+                 resend_api_key = CASE WHEN ?2 != '' THEN ?2 ELSE resend_api_key END,
+                 smtp_url = CASE WHEN ?3 != '' THEN ?3 ELSE smtp_url END,
+                 smtp_from = ?4,
+                 telegram_bot_token = CASE WHEN ?5 != '' THEN ?5 ELSE telegram_bot_token END,
+                 telegram_chat_id = ?6,
+                 telegram_enabled = ?7
+             WHERE id = 1",
+            params![
+                host_email.trim(),
+                resend_api_key.trim(),
+                smtp_url.trim(),
+                smtp_from.trim(),
+                telegram_bot_token.trim(),
+                telegram_chat_id.trim(),
+                if telegram_enabled { 1 } else { 0 }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_ics_cached_blocks(&self) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM busy_blocks WHERE source = 'ics_cache'",
+            [],
+            |r| r.get(0),
+        )
+    }
+
     pub fn save_google_oauth_tokens(
         &self,
         refresh_token: &str,
@@ -729,6 +796,97 @@ impl Database {
         self.get_meeting_type_by_slug(&clean_slug)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Failed to load saved meeting type.".to_string())
+    }
+
+    pub fn get_meeting_type_by_id(&self, id: i64) -> rusqlite::Result<Option<MeetingType>> {
+        self.conn
+            .query_row(
+                "SELECT id, slug, title, duration_minutes, description, location_label, active
+                 FROM meeting_types WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(MeetingType {
+                        id: r.get(0)?,
+                        slug: r.get(1)?,
+                        title: r.get(2)?,
+                        duration_minutes: r.get(3)?,
+                        description: r.get(4)?,
+                        location_label: r.get(5)?,
+                        active: r.get::<_, i64>(6)? != 0,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn update_meeting_type_by_id(
+        &mut self,
+        id: i64,
+        slug: &str,
+        title: &str,
+        duration_minutes: i64,
+        location_label: &str,
+        description: &str,
+    ) -> Result<MeetingType, String> {
+        let clean_slug = validate_meeting_slug(slug)?;
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err("Meeting title is required.".to_string());
+        }
+        let duration = duration_minutes.clamp(10, 240);
+        let location = if location_label.trim().is_empty() {
+            "Google Meet / Auto-Jitsi"
+        } else {
+            location_label.trim()
+        };
+        let desc = description.trim();
+
+        let existing = self
+            .get_meeting_type_by_id(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Meeting type not found.".to_string())?;
+
+        let conflict: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM meeting_types WHERE slug = ?1 AND id != ?2",
+                params![clean_slug, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if conflict.is_some() {
+            return Err(format!(
+                "Slug '/{clean_slug}' is already used by another meeting type."
+            ));
+        }
+
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE meeting_types
+             SET slug = ?1, title = ?2, duration_minutes = ?3, description = ?4, location_label = ?5
+             WHERE id = ?6",
+            params![clean_slug, clean_title, duration, desc, location, id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if existing.slug != clean_slug {
+            tx.execute(
+                "UPDATE burn_links SET meeting_slug = ?1 WHERE meeting_slug = ?2",
+                params![clean_slug, existing.slug],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE bookings SET meeting_slug = ?1 WHERE meeting_slug = ?2",
+                params![clean_slug, existing.slug],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+
+        self.get_meeting_type_by_id(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Failed to load updated meeting type.".to_string())
     }
 
     pub fn toggle_meeting_type(&self, id: i64) -> Result<(), String> {

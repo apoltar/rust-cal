@@ -480,3 +480,38 @@ fn meeting_types_crud_validation_and_mcp_upsert() {
     let text = res["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("/deep-dive"));
 }
+
+#[test]
+fn inline_edit_meeting_type_renames_slug_in_place_and_migrates_links() {
+    let mut db = Database::open_in_memory().expect("db");
+    let mt60 = db
+        .upsert_meeting_type("60", "Meeting with Alexey", 60, "Google Meet", "1hr meeting")
+        .expect("create /60");
+    let link = db
+        .create_burn_link("60", "Dmitry", false)
+        .expect("burn link on /60");
+
+    // Cannot rename to an existing slug ('30m')
+    assert!(db
+        .update_meeting_type_by_id(mt60.id, "30m", "Collision", 60, "", "")
+        .is_err());
+
+    // Rename /60 -> /60m in place (no duplicate row)
+    let renamed = db
+        .update_meeting_type_by_id(
+            mt60.id,
+            "60m",
+            "Meeting with Alexey",
+            60,
+            "Google Meet / Auto-Jitsi",
+            "1hr deep-dive session",
+        )
+        .expect("rename /60 to /60m");
+    assert_eq!(renamed.id, mt60.id);
+    assert_eq!(renamed.slug, "60m");
+    assert_eq!(db.list_all_meeting_types().unwrap().len(), 2);
+
+    // Existing burn link was migrated to /60m
+    let migrated_link = db.get_burn_link_by_token(&link.token).unwrap().unwrap();
+    assert_eq!(migrated_link.meeting_slug, "60m");
+}

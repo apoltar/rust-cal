@@ -15,7 +15,7 @@ use crate::mcp::{handle_jsonrpc, parse_scopes};
 use crate::outbound::OutboundClient;
 use crate::providers::{
     dispatch_notifications, exchange_google_code, google_oauth_authorize_url, provision_meeting,
-    sync_existing_bookings_to_google,
+    refresh_ics_busy_cache, sync_existing_bookings_to_google,
 };
 use crate::slots::{build_month_grid, common_timezones, parse_tz, prev_next_month};
 use crate::AppState;
@@ -41,6 +41,9 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/meeting-types/:id/delete", post(admin_delete_meeting_type))
         .route("/admin/bookings/:id/cancel", post(admin_cancel_booking))
         .route("/admin/calendars", get(admin_calendars_page))
+        .route("/admin/calendars/quick-connect", post(admin_quick_connect_ics))
+        .route("/admin/calendars/video", post(admin_save_video))
+        .route("/admin/calendars/notifications", post(admin_save_notifications))
         .route("/admin/calendars/simple", post(admin_save_simple))
         .route("/admin/calendars/advanced", post(admin_save_advanced))
         .route("/admin/calendars/sync-existing", post(admin_sync_existing))
@@ -925,6 +928,9 @@ struct AdminFlashQuery {
     err: Option<String>,
     copy: Option<String>,
     new_token: Option<String>,
+    edit_mt: Option<i64>,
+    new_mt: Option<String>,
+    tab: Option<String>,
 }
 
 struct BurnLinkVm {
@@ -956,6 +962,7 @@ struct MeetingTypeRowVm {
     slug: String,
     title: String,
     duration_minutes: i64,
+    location_label: String,
     description: String,
     active: bool,
     short_url: String,
@@ -970,6 +977,8 @@ struct AdminBookingsTemplate {
     flash_error: String,
     flash_copy_url: String,
     public_booking_url: String,
+    show_new_mt: bool,
+    editing_id: i64,
     meeting_types: Vec<MeetingTypeOptionVm>,
     all_meeting_types: Vec<MeetingTypeRowVm>,
     burn_links: Vec<BurnLinkVm>,
@@ -1056,6 +1065,7 @@ async fn admin_bookings_page(
             slug: m.slug,
             title: m.title,
             duration_minutes: m.duration_minutes,
+            location_label: m.location_label,
             description: m.description,
             active: m.active,
         })
@@ -1072,6 +1082,8 @@ async fn admin_bookings_page(
         flash_error: q.err.unwrap_or_default(),
         flash_copy_url: q.copy.unwrap_or_default(),
         public_booking_url: format!("{base}/{default_slug}"),
+        show_new_mt: q.new_mt.is_some(),
+        editing_id: q.edit_mt.unwrap_or(0),
         meeting_types,
         all_meeting_types,
         burn_links,
@@ -1081,6 +1093,8 @@ async fn admin_bookings_page(
 
 #[derive(Deserialize)]
 struct UpsertMeetingTypeForm {
+    #[serde(default)]
+    id: Option<i64>,
     slug: String,
     title: String,
     duration_minutes: i64,
@@ -1098,20 +1112,31 @@ async fn admin_upsert_meeting_type(
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
+    let editing_id = form.id.filter(|&v| v > 0);
     let res = {
-        let db = match state.db.lock() {
+        let mut db = match state.db.lock() {
             Ok(d) => d,
             Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
         };
         let settings = db.get_settings().expect("settings");
-        db.upsert_meeting_type(
-            &form.slug,
-            &form.title,
-            form.duration_minutes,
-            &form.location_label,
-            &form.description,
-        )
-        .map(|mt| {
+        let saved = match editing_id {
+            Some(id) => db.update_meeting_type_by_id(
+                id,
+                &form.slug,
+                &form.title,
+                form.duration_minutes,
+                &form.location_label,
+                &form.description,
+            ),
+            None => db.upsert_meeting_type(
+                &form.slug,
+                &form.title,
+                form.duration_minutes,
+                &form.location_label,
+                &form.description,
+            ),
+        };
+        saved.map(|mt| {
             let url = format!(
                 "{}/{}",
                 settings.public_base_url.trim_end_matches('/'),
@@ -1131,8 +1156,16 @@ async fn admin_upsert_meeting_type(
             urlencoding::encode(&url)
         ))
         .into_response(),
-        Err(err) => Redirect::to(&format!("/admin?err={}", urlencoding::encode(&err)))
-            .into_response(),
+        Err(err) => {
+            let edit_suffix = editing_id
+                .map(|id| format!("&edit_mt={id}"))
+                .unwrap_or_default();
+            Redirect::to(&format!(
+                "/admin?err={}{edit_suffix}",
+                urlencoding::encode(&err)
+            ))
+            .into_response()
+        }
     }
 }
 
@@ -1269,25 +1302,35 @@ struct DayRuleVm {
 struct AdminCalendarsTemplate {
     host_label: String,
     host_email: String,
+    effective_email: String,
     host_timezone: String,
+    public_domain: String,
     flash: String,
+    flash_error: String,
+    active_tab: String, // "quick" | "google"
     is_advanced: bool,
     ics_busy_url: String,
+    ics_connected: bool,
+    ics_cached_count: i64,
     simple_video_mode: String,
     static_video_url: String,
     has_resend_key: bool,
     has_smtp_url: bool,
+    email_status_label: String,
+    email_configured: bool,
     smtp_from: String,
     has_telegram_token: bool,
     telegram_chat_id: String,
     telegram_enabled: bool,
     google_connected: bool,
+    google_creds_saved: bool,
     google_account_email: String,
     google_client_id: String,
     has_google_secret: bool,
     google_calendar_id: String,
     google_write_sync: bool,
     google_auto_meet: bool,
+    agent_oauth_prompt: String,
     unsynced_count: usize,
     buffer_minutes: i64,
     daily_cap: i64,
@@ -1302,7 +1345,7 @@ async fn admin_calendars_page(
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
-    let (settings, rules, unsynced_count) = {
+    let (settings, rules, unsynced_count, ics_cached_count) = {
         let db = match state.db.lock() {
             Ok(d) => d,
             Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
@@ -1313,6 +1356,7 @@ async fn admin_calendars_page(
             db.list_unsynced_upcoming_bookings()
                 .map(|v| v.len())
                 .unwrap_or(0),
+            db.count_ics_cached_blocks().unwrap_or(0),
         )
     };
 
@@ -1334,33 +1378,188 @@ async fn admin_calendars_page(
         })
         .collect();
 
+    let is_advanced = settings.calendar_mode == "advanced";
+    let active_tab = match q.tab.as_deref() {
+        Some("google") => "google".to_string(),
+        Some("quick") => "quick".to_string(),
+        _ => {
+            if is_advanced {
+                "google".to_string()
+            } else {
+                "quick".to_string()
+            }
+        }
+    };
+
+    let base = settings.public_base_url.trim_end_matches('/');
+    let public_domain = base
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .to_string();
+    let callback_url = format!("{base}/admin/google/callback");
+    let agent_oauth_prompt = format!(
+        "Help me set up Google Calendar OAuth for my self-hosted RustCal at {base}.\n\
+         1. Enable Google Calendar API in Google Cloud.\n\
+         2. Create an OAuth 2.0 Web Client with Authorized Redirect URI: {callback_url}\n\
+         3. Add scopes: calendar.events, calendar.readonly, userinfo.email (and add my email as test user if in Testing mode).\n\
+         4. Give me the Client ID and Client Secret so I can paste them at {base}/admin/calendars?tab=google and click Sign in with Google."
+    );
+
+    let effective_email = if !settings.host_email.trim().is_empty() {
+        settings.host_email.clone()
+    } else if !settings.google_account_email.trim().is_empty() {
+        settings.google_account_email.clone()
+    } else {
+        "not set".to_string()
+    };
+
+    let (email_configured, email_status_label) = if !settings.resend_api_key.is_empty() {
+        (true, "Resend active".to_string())
+    } else if !settings.smtp_url.is_empty() {
+        (true, "SMTP active".to_string())
+    } else {
+        (false, "Email not set".to_string())
+    };
+
     render_html(AdminCalendarsTemplate {
         host_label: format_host_label(&settings),
         host_email: settings.host_email,
+        effective_email,
         host_timezone: settings.host_timezone,
+        public_domain,
         flash: q.flash.unwrap_or_default(),
-        is_advanced: settings.calendar_mode == "advanced",
+        flash_error: q.err.unwrap_or_default(),
+        active_tab,
+        is_advanced,
+        ics_connected: !settings.ics_busy_url.trim().is_empty(),
         ics_busy_url: settings.ics_busy_url,
+        ics_cached_count,
         simple_video_mode: settings.simple_video_mode,
         static_video_url: settings.static_video_url,
         has_resend_key: !settings.resend_api_key.is_empty(),
         has_smtp_url: !settings.smtp_url.is_empty(),
+        email_status_label,
+        email_configured,
         smtp_from: settings.smtp_from,
         has_telegram_token: !settings.telegram_bot_token.is_empty(),
         telegram_chat_id: settings.telegram_chat_id,
         telegram_enabled: settings.telegram_enabled,
         google_connected: !settings.google_refresh_token.is_empty(),
+        google_creds_saved: !settings.google_client_id.is_empty()
+            && !settings.google_client_secret.is_empty(),
         google_account_email: settings.google_account_email,
         google_client_id: settings.google_client_id,
         has_google_secret: !settings.google_client_secret.is_empty(),
         google_calendar_id: settings.google_calendar_id,
         google_write_sync: settings.google_write_sync,
         google_auto_meet: settings.google_auto_meet,
+        agent_oauth_prompt,
         unsynced_count,
         buffer_minutes: settings.buffer_minutes,
         daily_cap: settings.daily_cap,
         days,
     })
+}
+
+#[derive(Deserialize)]
+struct QuickConnectForm {
+    #[serde(default)]
+    ics_busy_url: String,
+}
+
+async fn admin_quick_connect_ics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<QuickConnectForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let trimmed = form.ics_busy_url.trim();
+    if let Ok(db) = state.db.lock() {
+        let _ = db.save_quick_connect_ics(trimmed);
+    }
+    if trimmed.is_empty() {
+        return Redirect::to(
+            "/admin/calendars?tab=quick&flash=Quick+Connect+cleared.+Using+SQLite+availability+only.",
+        )
+        .into_response();
+    }
+    match refresh_ics_busy_cache(&state).await {
+        Ok(count) => Redirect::to(&format!(
+            "/admin/calendars?tab=quick&flash={}",
+            urlencoding::encode(&format!(
+                "Calendar connected! Synced {count} busy events from your .ics feed."
+            ))
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?tab=quick&err={}",
+            urlencoding::encode(&format!("Link saved, but sync check failed: {err}"))
+        ))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct VideoModeForm {
+    #[serde(default)]
+    simple_video_mode: String,
+    #[serde(default)]
+    static_video_url: String,
+}
+
+async fn admin_save_video(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<VideoModeForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    if let Ok(db) = state.db.lock() {
+        let _ = db.update_video_mode(&form.simple_video_mode, &form.static_video_url);
+    }
+    Redirect::to("/admin/calendars?flash=Video+room+preference+saved.").into_response()
+}
+
+#[derive(Deserialize)]
+struct NotificationsForm {
+    #[serde(default)]
+    host_email: String,
+    #[serde(default)]
+    resend_api_key: String,
+    #[serde(default)]
+    smtp_url: String,
+    #[serde(default)]
+    smtp_from: String,
+    #[serde(default)]
+    telegram_bot_token: String,
+    #[serde(default)]
+    telegram_chat_id: String,
+    telegram_enabled: Option<String>,
+}
+
+async fn admin_save_notifications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<NotificationsForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    if let Ok(db) = state.db.lock() {
+        let _ = db.update_notification_channels(
+            &form.host_email,
+            &form.resend_api_key,
+            &form.smtp_url,
+            &form.smtp_from,
+            &form.telegram_bot_token,
+            &form.telegram_chat_id,
+            form.telegram_enabled.is_some(),
+        );
+    }
+    Redirect::to("/admin/calendars?flash=Email+and+Telegram+settings+saved.").into_response()
 }
 
 #[derive(Deserialize)]
@@ -1445,7 +1644,7 @@ async fn admin_save_advanced(
             form.activate.is_some(),
         );
     }
-    Redirect::to("/admin/calendars?flash=Advanced+Mode+settings+saved.+All+SQLite+bookings+preserved.")
+    Redirect::to("/admin/calendars?tab=google&flash=Google+OAuth+settings+saved.+Click+Sign+in+with+Google+to+connect.")
         .into_response()
 }
 
@@ -1459,7 +1658,7 @@ async fn admin_google_connect(State(state): State<AppState>, headers: HeaderMap)
     };
     if settings.google_client_id.is_empty() || settings.google_client_secret.is_empty() {
         return Redirect::to(
-            "/admin/calendars?flash=Save+Google+OAuth+Client+ID+and+Secret+first.",
+            "/admin/calendars?tab=google&err=Enter+and+save+Google+OAuth+Client+ID+%26+Secret+first+(or+copy+the+AI+Agent+setup+prompt+above).",
         )
         .into_response();
     }

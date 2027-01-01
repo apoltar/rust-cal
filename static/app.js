@@ -93,4 +93,55 @@
       });
     });
   });
+
+  // 5. Meeting Type duration quick-select pills
+  document.querySelectorAll("[data-duration-pill]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var val = btn.getAttribute("data-duration-pill");
+      var form = btn.closest("form");
+      if (!form || !val) return;
+      var input = form.querySelector('input[name="duration_minutes"]');
+      if (input) input.value = val;
+      form.querySelectorAll("[data-duration-pill]").forEach(function (p) {
+        p.classList.toggle("active", p === btn);
+      });
+    });
+  });
+
+  // 6. Calendar Quick Connect / Google OAuth tab toggle & Personal Video Room reveal
+  document.querySelectorAll("[data-cal-tab]").forEach(function (tab) {
+    tab.addEventListener("click", function (e) {
+      e.preventDefault();
+      var target = tab.getAttribute("data-cal-tab");
+      document.querySelectorAll("[data-cal-tab]").forEach(function (t) {
+        t.classList.toggle("active", t === tab);
+      });
+      document.querySelectorAll("[data-cal-panel]").forEach(function (panel) {
+        panel.style.display =
+          panel.getAttribute("data-cal-panel") === target ? "block" : "none";
+      });
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, "", "/admin/calendars?tab=" + target);
+      }
+    });
+  });
+
+  var personalLinkWrap = document.getElementById("personal-link-wrap");
+  var videoModeInput = document.getElementById("video-mode-input");
+  document.querySelectorAll("[data-video-mode]").forEach(function (pill) {
+    pill.addEventListener("click", function () {
+      var mode = pill.getAttribute("data-video-mode") || "jitsi";
+      document.querySelectorAll("[data-video-mode]").forEach(function (p) {
+        p.classList.toggle("active", p === pill);
+      });
+      if (videoModeInput) videoModeInput.value = mode;
+      if (personalLinkWrap) {
+        personalLinkWrap.style.display = mode === "static" ? "flex" : "none";
+      }
+      if (mode === "jitsi") {
+        var form = pill.closest("form");
+        if (form) form.submit();
+      }
+    });
+  });
 })();
