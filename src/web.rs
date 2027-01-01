@@ -31,7 +31,7 @@ fn asset_version() -> &'static str {
     VERSION
         .get_or_init(|| {
             let full = crate::db::sha256_hex(&format!("{APP_CSS}::{APP_JS}"));
-            full[..10].to_string()
+            format!("v2-{}", &full[..10])
         })
         .as_str()
 }
@@ -72,6 +72,7 @@ pub fn router(state: AppState) -> Router {
         .route("/b/:manage_token/cancel", post(booking_cancel_guest))
         .route("/:slug", get(guest_booking_page))
         .route("/:slug/book", post(guest_book_submit))
+        .fallback(|| async { (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found") })
         .with_state(state)
 }
 
