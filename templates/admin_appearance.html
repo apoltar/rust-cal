@@ -238,7 +238,7 @@
                 </select>
 
                 <label class="btn btn-xs" style="cursor: pointer;">
-                  Upload Wallpaper
+                  Upload Wallpaper (max 5 MB)
                   <input id="bg-file-input" type="file" accept=".svg,.png,.webp,.jpg,.jpeg,image/svg+xml,image/png,image/webp,image/jpeg" style="display: none;">
                 </label>
                 <button type="button" id="bg-remove-btn" class="btn btn-xs btn-danger"{% if !has_bg_image %} style="display: none;"{% endif %}>Remove</button>
@@ -301,15 +301,6 @@
             </div>
           </div>
         </section>
-
-        <!-- Dedicated Form Footer: Reset to Defaults & Save Appearance -->
-        <div class="appearance-form-footer">
-          <button type="submit" form="reset-appearance-form" class="btn btn-sm btn-muted">Reset to Defaults</button>
-          <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-            <span id="form-dirty-hint" class="appearance-dirty-hint">All changes saved</span>
-            <button type="submit" class="btn btn-primary appearance-save-btn">Save Appearance</button>
-          </div>
-        </div>
       </form>
 
       <!-- Right Column: Sticky Live Interactive Guest Page Preview -->
@@ -322,7 +313,7 @@
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
             <span id="preview-save-badge" class="badge badge-success">Saved &amp; Live</span>
-            <button type="submit" form="appearance-form" id="preview-quick-save-btn" class="btn btn-primary btn-sm" style="display: none;">Save Changes</button>
+            <button type="submit" form="reset-appearance-form" class="btn btn-xs btn-muted">Reset to Defaults</button>
           </div>
         </div>
 

@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use askama::Template;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::db::{
-    compute_monogram, sanitize_hex_color, sanitize_hex_color_or, validate_logo_data_uri,
+    compute_monogram, sanitize_hex_color, sanitize_hex_color_or, validate_wallpaper_data_uri,
     AppearanceV2Update, AvailabilityRule, BookingError, NewBookingRequest, Settings,
     MAX_CALENDAR_SOURCES,
 };
@@ -86,7 +86,12 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/availability/overrides/:id/delete", post(admin_delete_date_override))
         .route("/admin/google/connect", get(admin_google_connect))
         .route("/admin/google/callback", get(admin_google_callback))
-        .route("/admin/appearance", get(admin_appearance_page).post(admin_save_appearance))
+        .route(
+            "/admin/appearance",
+            get(admin_appearance_page)
+                .post(admin_save_appearance)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/admin/appearance/reset", post(admin_reset_appearance))
         .route("/admin/mcp", get(admin_mcp_page))
         .route("/admin/mcp/tokens", post(admin_create_mcp_token))
@@ -529,7 +534,7 @@ pub fn build_guest_theme_css(settings: &Settings) -> String {
             )
         }
         "custom" => {
-            if let Ok(valid_uri) = validate_logo_data_uri(&settings.bg_image_data_uri) {
+            if let Ok(valid_uri) = validate_wallpaper_data_uri(&settings.bg_image_data_uri) {
                 if !valid_uri.is_empty() {
                     let veil = 1.0 - alpha;
                     format!(

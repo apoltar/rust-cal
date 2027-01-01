@@ -707,7 +707,7 @@ impl Database {
                 )
                 .map_err(|e| e.to_string())?;
         } else if !upd.bg_image_data_uri.trim().is_empty() {
-            let valid_bg = validate_logo_data_uri(upd.bg_image_data_uri)?;
+            let valid_bg = validate_wallpaper_data_uri(upd.bg_image_data_uri)?;
             if pattern == "none" {
                 pattern = "custom";
             }
@@ -2552,13 +2552,28 @@ pub fn sanitize_hex_color_or(raw: &str, fallback: &str) -> String {
     }
 }
 
+pub const MAX_WALLPAPER_DATA_URI_LEN: usize = 7_200_000;
+
 pub fn validate_logo_data_uri(raw: &str) -> Result<String, String> {
+    validate_image_data_uri(raw, 380_000, "Logo file", "256 KB")
+}
+
+pub fn validate_wallpaper_data_uri(raw: &str) -> Result<String, String> {
+    validate_image_data_uri(raw, MAX_WALLPAPER_DATA_URI_LEN, "Background image", "5 MB")
+}
+
+fn validate_image_data_uri(
+    raw: &str,
+    max_len: usize,
+    label: &str,
+    max_human: &str,
+) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if trimmed.len() > 380_000 {
-        return Err("Logo file is too large (max 256 KB).".to_string());
+    if trimmed.len() > max_len {
+        return Err(format!("{label} is too large (max {max_human})."));
     }
     const ALLOWED_PREFIXES: &[&str] = &[
         "data:image/svg+xml;base64,",
@@ -2567,7 +2582,7 @@ pub fn validate_logo_data_uri(raw: &str) -> Result<String, String> {
         "data:image/jpeg;base64,",
     ];
     let Some(prefix) = ALLOWED_PREFIXES.iter().find(|p| trimmed.starts_with(*p)) else {
-        return Err("Logo must be an SVG, PNG, WebP, or JPEG image.".to_string());
+        return Err(format!("{label} must be an SVG, PNG, WebP, or JPEG image."));
     };
     let payload = &trimmed[prefix.len()..];
     if payload.is_empty()

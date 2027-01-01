@@ -250,8 +250,6 @@
     var discardBtn = document.getElementById("appearance-discard-btn");
     var previewSaveBadge = document.getElementById("preview-save-badge");
     var previewStatusDot = document.getElementById("preview-status-dot");
-    var previewQuickSaveBtn = document.getElementById("preview-quick-save-btn");
-    var formDirtyHint = document.getElementById("form-dirty-hint");
     var appearanceForm = document.getElementById("appearance-form");
     var resetForm = document.getElementById("reset-appearance-form");
 
@@ -328,13 +326,6 @@
       }
       if (previewStatusDot) {
         previewStatusDot.className = dirty ? "dot-amber" : "dot-green";
-      }
-      if (previewQuickSaveBtn) {
-        previewQuickSaveBtn.style.display = dirty ? "" : "none";
-      }
-      if (formDirtyHint) {
-        formDirtyHint.textContent = dirty ? "Unsaved changes" : "All changes saved";
-        formDirtyHint.classList.toggle("is-dirty", dirty);
       }
     }
 
@@ -764,10 +755,10 @@
         var file = bgFileInput.files && bgFileInput.files[0];
         if (!file) return;
         if (bgUploadErr) bgUploadErr.style.display = "none";
-        if (file.size > 262144) {
+        if (file.size > 5242880) {
           if (bgUploadErr) {
             bgUploadErr.textContent =
-              "Background image exceeds 256 KB limit. Please choose a smaller SVG, PNG, or WebP.";
+              "Background image exceeds 5 MB limit. Please choose an SVG, PNG, WebP, or JPG under 5 MB.";
             bgUploadErr.style.display = "block";
           }
           bgFileInput.value = "";
@@ -776,8 +767,11 @@
         var reader = new FileReader();
         reader.onload = function () {
           var uri = String(reader.result || "");
-          var kb = Math.max(0.1, file.size / 1024).toFixed(1);
-          var label = file.name + " · " + kb + " KB";
+          var sizeLabel =
+            file.size >= 1048576
+              ? (file.size / 1048576).toFixed(2) + " MB"
+              : Math.max(0.1, file.size / 1024).toFixed(1) + " KB";
+          var label = file.name + " · " + sizeLabel;
           currentBgUri = uri;
           if (bgDataUriInput) bgDataUriInput.value = uri;
           if (bgFilenameInput) bgFilenameInput.value = label;

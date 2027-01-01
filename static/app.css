@@ -2689,38 +2689,6 @@ textarea { resize: vertical; min-height: 76px; }
   top: 16px;
 }
 
-.appearance-form-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 14px 18px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--outline-variant);
-  background: var(--surface-lowest);
-}
-
-.appearance-dirty-hint {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-}
-
-.appearance-dirty-hint.is-dirty {
-  color: var(--warning-ink);
-  background: var(--warning-bg);
-  border: 1px solid #F3D185;
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
-}
-
-.appearance-save-btn {
-  min-height: 40px;
-  padding: 9px 20px;
-  font-weight: 600;
-}
-
 .dot-amber {
   width: 8px;
   height: 8px;

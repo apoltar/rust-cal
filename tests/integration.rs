@@ -1043,7 +1043,35 @@ fn appearance_v2_secondary_harmony_and_background_patterns() {
     assert!(css_custom.contains("--surface-low:#EEF2FF;"));
     assert!(css_custom.contains(valid_bg));
 
-    // 3. Rejects invalid wallpaper URI
+    // 3. Multi-megabyte wallpaper (~3 MB raw -> 4M base64 chars) is accepted and rendered in theme CSS
+    let large_b64 = format!("data:image/png;base64,{}", "A".repeat(4_000_000));
+    db.update_appearance_v2(rustcal::db::AppearanceV2Update {
+        layout_theme: "sidebar",
+        brand_name: "Carter Studio",
+        accent_color: "#3730A3",
+        secondary_color: "#EEF2FF",
+        secondary_auto: false,
+        bg_pattern: "custom",
+        bg_opacity: 20,
+        surface_tone: "crisp",
+        corner_style: "rounded",
+        hide_powered_by: false,
+        monogram_fallback: true,
+        logo_data_uri: "",
+        logo_filename: "",
+        clear_logo: false,
+        bg_image_data_uri: &large_b64,
+        bg_image_filename: "wallpaper.png · 3.00 MB",
+        clear_bg_image: false,
+    })
+    .expect("3 MB wallpaper should be accepted");
+    let s_large = db.get_settings().unwrap();
+    let css_large = rustcal::web::build_guest_theme_css(&s_large);
+    assert!(css_large.contains("url(\"data:image/png;base64,AAAA"));
+
+    // 4. Oversized wallpaper (> 5 MB / > 7.2M base64 chars) and invalid URI are rejected
+    let oversized_b64 = format!("data:image/png;base64,{}", "A".repeat(7_300_000));
+    assert!(rustcal::db::validate_wallpaper_data_uri(&oversized_b64).is_err());
     assert!(db
         .update_appearance_v2(rustcal::db::AppearanceV2Update {
             layout_theme: "editorial",
@@ -1066,7 +1094,7 @@ fn appearance_v2_secondary_harmony_and_background_patterns() {
         })
         .is_err());
 
-    // 4. Reset restores defaults
+    // 5. Reset restores defaults
     db.reset_appearance().unwrap();
     let reset = db.get_settings().unwrap();
     assert!(reset.secondary_auto);
