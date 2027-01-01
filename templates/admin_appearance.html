@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Appearance &amp; Theme Customization — RustCal</title>
+  <link rel="stylesheet" href="/static/{{ asset_v }}/app.css">
+</head>
+<body class="page-shell">
+  <header class="topbar">
+    <a class="brand" href="/admin"><span class="brand-mark">RC</span><span>RustCal</span></a>
+    <nav class="admin-nav">
+      <a class="nav-tab" href="/admin">Bookings &amp; Links</a>
+      <a class="nav-tab" href="/admin/calendars">Calendars &amp; Mode</a>
+      <a class="nav-tab active" href="/admin/appearance">Appearance</a>
+      <a class="nav-tab" href="/admin/mcp">MCP &amp; Agent</a>
+    </nav>
+    <span class="host-status"><span class="dot-green"></span>{{ host_label }}</span>
+  </header>
+
+  <main class="container">
+    {% if !flash_error.is_empty() %}
+    <div class="banner banner-error">{{ flash_error }}</div>
+    {% endif %}
+
+    {% if !flash.is_empty() %}
+    <div class="banner banner-success">{{ flash }}</div>
+    {% endif %}
+
+    <form id="reset-appearance-form" method="post" action="/admin/appearance/reset" style="display: none;"></form>
+
+    <div class="appearance-grid">
+      <!-- Left Column: Customization Controls -->
+      <form id="appearance-form" method="post" action="/admin/appearance" class="appearance-controls">
+        <input type="hidden" id="logo-data-uri-input" name="logo_data_uri" value="">
+        <input type="hidden" id="logo-filename-input" name="logo_filename" value="{{ logo_filename }}">
+        <input type="hidden" id="clear-logo-input" name="clear_logo" value="0">
+        <input type="hidden" id="secondary-auto-input" name="secondary_auto" value="{% if secondary_auto %}1{% else %}0{% endif %}">
+        <input type="hidden" id="bg-data-uri-input" name="bg_image_data_uri" value="">
+        <input type="hidden" id="bg-filename-input" name="bg_image_filename" value="{{ bg_image_filename }}">
+        <input type="hidden" id="clear-bg-input" name="clear_bg_image" value="0">
+
+        <!-- 1. Brand Identity & Custom Logo -->
+        <section class="card" style="margin-bottom: 0;">
+          <div class="card-header" style="margin-bottom: 14px;">
+            <h1 class="card-title" style="margin: 0;">Brand Identity &amp; Custom Logo</h1>
+            <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">Max 256 KB</span>
+          </div>
+
+          <div class="logo-upload-row">
+            <div style="display: flex; align-items: center; gap: 12px; min-width: 0;">
+              <div class="logo-thumb-box" id="logo-thumb-box">
+                {% if has_custom_logo %}
+                <img id="logo-thumb-img" src="{{ logo_data_uri }}" alt="Custom logo">
+                <span id="logo-thumb-mono" class="brand-mark" style="display: none;">{{ brand_monogram }}</span>
+                {% else %}
+                <img id="logo-thumb-img" src="" alt="Custom logo" style="display: none;">
+                <span id="logo-thumb-mono" class="brand-mark">{{ brand_monogram }}</span>
+                {% endif %}
+              </div>
+              <div style="min-width: 0;">
+                <div id="logo-file-status" class="mono" style="font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                  {% if has_custom_logo %}
+                    {% if !logo_filename.is_empty() %}{{ logo_filename }}{% else %}Custom logo uploaded{% endif %}
+                  {% else %}
+                    No custom logo uploaded
+                  {% endif %}
+                </div>
+                <div style="font-size: 12px; color: var(--on-surface-variant);">SVG, PNG, or WebP</div>
+              </div>
+            </div>
+
+            <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+              <label class="btn btn-sm" style="cursor: pointer;">
+                Upload SVG / PNG
+                <input id="logo-file-input" type="file" accept=".svg,.png,.webp,.jpg,.jpeg,image/svg+xml,image/png,image/webp,image/jpeg" style="display: none;">
+              </label>
+              <button type="button" id="logo-remove-btn" class="btn btn-sm btn-danger"{% if !has_custom_logo %} style="display: none;"{% endif %}>Remove</button>
+            </div>
+          </div>
+          <div id="logo-upload-error" class="banner banner-error" style="display: none; margin-top: 10px; margin-bottom: 0;"></div>
+
+          <div class="grid-2" style="gap: 12px; margin-top: 14px; align-items: end;">
+            <div class="field" style="margin: 0;">
+              <label for="brand-name-input">Brand / Workspace Name</label>
+              <input id="brand-name-input" name="brand_name" type="text" value="{{ brand_name }}" placeholder="RustCal or Carter Studio">
+            </div>
+
+            <label class="checkbox-row mono-fallback-box">
+              <input id="monogram-fallback-cb" type="checkbox" name="monogram_fallback" value="1" {% if monogram_fallback %}checked{% endif %}>
+              <span>Monogram fallback (<strong id="monogram-preview-code" class="mono">{{ brand_monogram }}</strong>)</span>
+            </label>
+          </div>
+
+          <label class="checkbox-row" style="margin-top: 12px;">
+            <input id="hide-powered-cb" type="checkbox" name="hide_powered_by" value="1" {% if hide_powered_by %}checked{% endif %}>
+            <span>Hide &ldquo;Powered by RustCal&rdquo; footer on guest pages (white-label mode)</span>
+          </label>
+        </section>
+
+        <!-- 2. Layout Theme Picker -->
+        <section class="card" style="margin-bottom: 0;">
+          <div class="card-header" style="margin-bottom: 14px;">
+            <div>
+              <h2 class="card-title" style="margin: 0;">Layout Theme</h2>
+              <p class="card-subtitle">Base structure for public booking and personal invite pages.</p>
+            </div>
+            <span class="badge mono">3 layouts</span>
+          </div>
+
+          <div class="theme-picker-grid">
+            <!-- Theme 1: Editorial Split -->
+            <label class="theme-choice">
+              <input type="radio" name="layout_theme" value="editorial" {% if is_editorial %}checked{% endif %}>
+              <div class="theme-choice-card">
+                <div class="wf-box wf-editorial">
+                  <div class="wf-pane">
+                    <span class="wf-dot"></span>
+                    <span class="wf-line"></span>
+                    <span class="wf-line short"></span>
+                  </div>
+                  <div class="wf-pane wf-cal">
+                    <span></span><span></span><span class="wf-hi"></span><span></span>
+                    <span></span><span></span><span></span><span></span>
+                  </div>
+                  <div class="wf-pane">
+                    <span class="wf-pill-hi"></span>
+                    <span class="wf-pill"></span>
+                    <span class="wf-cta"></span>
+                  </div>
+                </div>
+                <div class="theme-choice-label">Editorial Split</div>
+              </div>
+            </label>
+
+            <!-- Theme 2: Minimal Centered -->
+            <label class="theme-choice">
+              <input type="radio" name="layout_theme" value="centered" {% if is_centered %}checked{% endif %}>
+              <div class="theme-choice-card">
+                <div class="wf-box wf-centered">
+                  <span class="wf-logo-sq"></span>
+                  <span class="wf-line mid"></span>
+                  <div class="wf-center-card">
+                    <div class="wf-strip">
+                      <span></span><span class="wf-hi"></span><span></span><span></span>
+                    </div>
+                    <div class="wf-slots">
+                      <span></span><span class="wf-pill-hi"></span><span></span>
+                    </div>
+                  </div>
+                </div>
+                <div class="theme-choice-label">Minimal Centered</div>
+              </div>
+            </label>
+
+            <!-- Theme 3: Studio Sidebar -->
+            <label class="theme-choice">
+              <input type="radio" name="layout_theme" value="sidebar" {% if is_sidebar %}checked{% endif %}>
+              <div class="theme-choice-card">
+                <div class="wf-box wf-sidebar">
+                  <div class="wf-side-dark">
+                    <span class="wf-side-sq"></span>
+                    <span class="wf-side-line"></span>
+                    <span class="wf-side-line short"></span>
+                  </div>
+                  <div class="wf-side-main">
+                    <div class="wf-side-cols">
+                      <span class="wf-side-cal"></span>
+                      <div class="wf-side-right">
+                        <span class="wf-pill-hi"></span>
+                        <span class="wf-pill"></span>
+                        <span class="wf-cta"></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="theme-choice-label">Studio Sidebar</div>
+              </div>
+            </label>
+          </div>
+        </section>
+
+        <!-- 3. Colors, Background & Shape -->
+        <section class="card" style="margin-bottom: 0;">
+          <h2 class="card-title" style="margin: 0 0 14px;">Colors, Background &amp; Shape</h2>
+
+          <!-- Row 1: Primary Accent -->
+          <div class="accent-picker-row">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <label for="accent-hex-input" style="font-size: 13px; font-weight: 500; margin: 0; min-width: 112px;">Primary Accent</label>
+              <input id="accent-color-picker" type="color" value="{{ accent_color }}" aria-label="Primary accent color" class="color-swatch-input">
+              <input id="accent-hex-input" name="accent_color" type="text" value="{{ accent_color }}" maxlength="7" class="mono" style="width: 88px; text-transform: uppercase;">
+            </div>
+
+            <div class="preset-swatches" role="group" aria-label="Quick accent swatches">
+              <button type="button" class="swatch-btn" data-swatch="#903F00" title="Rust Ochre" style="background: #903F00;"></button>
+              <button type="button" class="swatch-btn" data-swatch="#0F766E" title="Deep Forest" style="background: #0F766E;"></button>
+              <button type="button" class="swatch-btn" data-swatch="#3730A3" title="Studio Indigo" style="background: #3730A3;"></button>
+              <button type="button" class="swatch-btn" data-swatch="#1E1B4B" title="Midnight Navy" style="background: #1E1B4B;"></button>
+              <button type="button" class="swatch-btn" data-swatch="#BE123C" title="Crimson" style="background: #BE123C;"></button>
+            </div>
+          </div>
+
+          <!-- Row 2: Secondary / Surface Accent Color -->
+          <div class="appearance-subrow">
+            <div class="accent-picker-row" style="margin-bottom: 6px; gap: 8px;">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <label for="secondary-hex-input" style="font-size: 13px; font-weight: 500; margin: 0; min-width: 112px;">Secondary / Surface</label>
+                <input id="secondary-color-picker" type="color" value="{{ secondary_color }}" aria-label="Secondary surface accent color" class="color-swatch-input">
+                <input id="secondary-hex-input" name="secondary_color" type="text" value="{{ secondary_color }}" maxlength="7" class="mono" style="width: 88px; text-transform: uppercase;">
+                <button type="button" id="secondary-auto-btn" class="auto-match-pill{% if secondary_auto %} active{% endif %}">
+                  Auto-match Primary
+                </button>
+              </div>
+
+              <div class="preset-swatches" role="group" aria-label="Quick secondary tint swatches">
+                <button type="button" class="swatch-btn" data-secondary-swatch="#FFF1EB" title="Warm Peach Tint" style="background: #FFF1EB;"></button>
+                <button type="button" class="swatch-btn" data-secondary-swatch="#F0FDFA" title="Mint Tint" style="background: #F0FDFA;"></button>
+                <button type="button" class="swatch-btn" data-secondary-swatch="#EEF2FF" title="Cool Indigo Tint" style="background: #EEF2FF;"></button>
+                <button type="button" class="swatch-btn" data-secondary-swatch="#F1F5F9" title="Soft Slate Tint" style="background: #F1F5F9;"></button>
+              </div>
+            </div>
+            <p style="margin: 0; font-size: 12px; color: var(--on-surface-variant);">Controls input fills, secondary chips, available calendar cells &amp; subtle borders.</p>
+          </div>
+
+          <!-- Row 3: Background Pattern & Custom Wallpaper -->
+          <div class="appearance-subrow">
+            <div class="bg-controls-row">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <label for="bg-pattern-select" style="font-size: 13px; font-weight: 500; margin: 0;">Background</label>
+                <select id="bg-pattern-select" name="bg_pattern" style="width: auto; min-width: 158px; padding: 6px 10px; font-size: 13px;">
+                  <option value="none" {% if is_bg_none %}selected{% endif %}>None</option>
+                  <option value="dots" {% if is_bg_dots %}selected{% endif %}>Dot Matrix</option>
+                  <option value="grid" {% if is_bg_grid %}selected{% endif %}>Architectural Grid</option>
+                  <option value="topo" {% if is_bg_topo %}selected{% endif %}>Topographic Lines</option>
+                  <option value="mesh" {% if is_bg_mesh %}selected{% endif %}>Soft Mesh Gradient</option>
+                  <option value="custom" {% if is_bg_custom %}selected{% endif %}>Custom Wallpaper</option>
+                </select>
+
+                <label class="btn btn-xs" style="cursor: pointer;">
+                  Upload Wallpaper
+                  <input id="bg-file-input" type="file" accept=".svg,.png,.webp,.jpg,.jpeg,image/svg+xml,image/png,image/webp,image/jpeg" style="display: none;">
+                </label>
+                <button type="button" id="bg-remove-btn" class="btn btn-xs btn-danger"{% if !has_bg_image %} style="display: none;"{% endif %}>Remove</button>
+              </div>
+
+              <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--on-surface-variant);">
+                <span>Opacity</span>
+                <input id="bg-opacity-range" name="bg_opacity" type="range" min="0" max="40" value="{{ bg_opacity }}" style="width: 72px; padding: 0; border: none; accent-color: var(--primary);">
+                <span id="bg-opacity-label" class="mono" style="min-width: 30px; color: var(--on-bg);">{{ bg_opacity }}%</span>
+              </label>
+            </div>
+            <div id="bg-file-status" class="mono" style="font-size: 11px; color: var(--on-surface-variant); margin-top: 6px;{% if !has_bg_image %} display: none;{% endif %}">
+              {% if has_bg_image %}
+                {% if !bg_image_filename.is_empty() %}{{ bg_image_filename }}{% else %}Custom wallpaper uploaded{% endif %}
+              {% endif %}
+            </div>
+            <div id="bg-upload-error" class="banner banner-error" style="display: none; margin-top: 8px; margin-bottom: 0;"></div>
+          </div>
+
+          <!-- Row 4: Page & Surface Tone + Corner Style -->
+          <div class="tone-corner-grid appearance-subrow">
+            <div>
+              <div style="font-size: 12px; font-weight: 500; color: var(--on-surface-variant); margin-bottom: 6px;">Page &amp; Surface Tone</div>
+              <div class="tone-pills">
+                <label class="tone-opt">
+                  <input type="radio" name="surface_tone" value="warm" {% if is_tone_warm %}checked{% endif %}>
+                  <span style="background: #FDFBF7; color: #231914;">Warm Paper</span>
+                </label>
+                <label class="tone-opt">
+                  <input type="radio" name="surface_tone" value="crisp" {% if is_tone_crisp %}checked{% endif %}>
+                  <span style="background: #FFFFFF; color: #0F172A;">Crisp White</span>
+                </label>
+                <label class="tone-opt">
+                  <input type="radio" name="surface_tone" value="slate" {% if is_tone_slate %}checked{% endif %}>
+                  <span style="background: #F1F5F9; color: #0F172A;">Soft Slate</span>
+                </label>
+                <label class="tone-opt">
+                  <input type="radio" name="surface_tone" value="carbon" {% if is_tone_carbon %}checked{% endif %}>
+                  <span style="background: #181B20; color: #F4F4F5;">Dark Carbon</span>
+                </label>
+              </div>
+            </div>
+
+            <div>
+              <div style="font-size: 12px; font-weight: 500; color: var(--on-surface-variant); margin-bottom: 6px;">Corner Style</div>
+              <div class="corner-pills">
+                <label class="corner-opt">
+                  <input type="radio" name="corner_style" value="sharp" {% if is_corner_sharp %}checked{% endif %}>
+                  <span style="border-radius: 3px;">Sharp</span>
+                </label>
+                <label class="corner-opt">
+                  <input type="radio" name="corner_style" value="rounded" {% if is_corner_rounded %}checked{% endif %}>
+                  <span style="border-radius: 8px;">Rounded</span>
+                </label>
+                <label class="corner-opt">
+                  <input type="radio" name="corner_style" value="pill" {% if is_corner_pill %}checked{% endif %}>
+                  <span style="border-radius: 9999px;">Pill</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Dedicated Form Footer: Reset to Defaults & Save Appearance -->
+        <div class="appearance-form-footer">
+          <button type="submit" form="reset-appearance-form" class="btn btn-sm btn-muted">Reset to Defaults</button>
+          <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+            <span id="form-dirty-hint" class="appearance-dirty-hint">All changes saved</span>
+            <button type="submit" class="btn btn-primary appearance-save-btn">Save Appearance</button>
+          </div>
+        </div>
+      </form>
+
+      <!-- Right Column: Sticky Live Interactive Guest Page Preview -->
+      <section class="appearance-preview-col" aria-label="Live guest preview">
+        <div class="card preview-action-bar" style="margin-bottom: 12px; padding: 12px 16px;">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <span id="preview-status-dot" class="dot-green"></span>
+            <strong style="font-family: var(--font-display); font-size: 15px;">Live Guest Preview</strong>
+            <a class="slug-pill" href="/{{ sample_slug }}" target="_blank" rel="noopener">/{{ sample_slug }} &#8599;</a>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span id="preview-save-badge" class="badge badge-success">Saved &amp; Live</span>
+            <button type="submit" form="appearance-form" id="preview-quick-save-btn" class="btn btn-primary btn-sm" style="display: none;">Save Changes</button>
+          </div>
+        </div>
+
+        <div class="preview-browser-frame">
+          <div class="preview-browser-chrome">
+            <div style="display: flex; gap: 5px;">
+              <span class="chrome-dot"></span>
+              <span class="chrome-dot"></span>
+              <span class="chrome-dot"></span>
+            </div>
+            <span class="chrome-url mono">{{ public_domain }}/{{ sample_slug }}</span>
+            <span id="preview-theme-badge" class="mono" style="font-size: 11px; color: var(--on-surface-variant);">{{ layout_theme_label }}</span>
+          </div>
+
+          <!-- Dynamic Live Preview Stage -->
+          <div
+            id="appearance-preview-root"
+            class="preview-stage"
+            data-initial-theme="{{ layout_theme }}"
+            data-initial-tone="{{ surface_tone }}"
+            data-initial-corners="{{ corner_style }}"
+            data-initial-accent="{{ accent_color }}"
+            data-initial-secondary="{{ secondary_color }}"
+            data-initial-secondary-auto="{% if secondary_auto %}1{% else %}0{% endif %}"
+            data-initial-bg-pattern="{{ bg_pattern }}"
+            data-initial-bg-opacity="{{ bg_opacity }}"
+            data-has-bg-image="{% if has_bg_image %}1{% else %}0{% endif %}"
+            data-bg-image-uri="{{ bg_image_data_uri }}"
+            data-host-name="{{ host_name }}"
+            data-has-logo="{% if has_custom_logo %}1{% else %}0{% endif %}"
+            data-logo-uri="{{ logo_data_uri }}"
+          >
+            <!-- Miniature Preview A: Editorial Split -->
+            <div class="pv-layout pv-editorial pv-bg-target" data-pv-layout="editorial" style="{% if !is_editorial %}display: none;{% endif %}">
+              <div class="pv-topbar">
+                <div class="pv-brand">
+                  <span class="pv-logo-slot"></span>
+                  <span class="pv-brand-name">{{ brand_preview_name }}</span>
+                  <span class="pv-slug-pill mono">/{{ sample_slug }}</span>
+                </div>
+              </div>
+              <div class="pv-ed-card">
+                <div class="pv-ed-col">
+                  <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 8px;">
+                    <span class="pv-avatar">{{ host_initial }}</span>
+                    <span style="font-size: 11px; font-weight: 600;">{{ host_name }}</span>
+                  </div>
+                  <div class="pv-title">{{ sample_title }}</div>
+                  <div class="pv-pills-row">
+                    <span class="pv-pill mono">{{ sample_duration }} min</span>
+                    <span class="pv-pill">Google Meet</span>
+                  </div>
+                  <div class="pv-tz-box mono">{{ host_timezone }}</div>
+                </div>
+                <div class="pv-ed-col pv-ed-div">
+                  <div class="pv-subhead">January 2027</div>
+                  <div class="pv-cal-mini">
+                    <span>4</span><span>5</span><span>6</span><span class="pv-cal-active">7</span><span>8</span>
+                    <span>11</span><span>12</span><span>13</span><span>14</span><span>15</span>
+                  </div>
+                </div>
+                <div class="pv-ed-col pv-ed-div">
+                  <div class="pv-subhead">Thu, Jan 07</div>
+                  <div class="pv-slot-col">
+                    <span class="pv-slot">09:30</span>
+                    <span class="pv-slot active">12:30</span>
+                    <span class="pv-slot">14:00</span>
+                  </div>
+                  <div class="pv-cta">Confirm Booking</div>
+                </div>
+              </div>
+              <div class="pv-footer" data-pv-footer>Powered by RustCal</div>
+            </div>
+
+            <!-- Miniature Preview B: Minimal Centered -->
+            <div class="pv-layout pv-centered pv-bg-target" data-pv-layout="centered" style="{% if !is_centered %}display: none;{% endif %}">
+              <div class="pv-center-head">
+                <span class="pv-logo-slot pv-logo-lg"></span>
+                <span class="pv-brand-name mono" style="font-size: 11px; opacity: 0.75;">{{ brand_preview_name }}</span>
+                <div class="pv-title" style="font-size: 16px;">{{ sample_title }}</div>
+                <div class="pv-pills-row" style="justify-content: center;">
+                  <span class="pv-pill mono">{{ sample_duration }} min</span>
+                  <span class="pv-pill">Google Meet</span>
+                  <span class="pv-pill mono">{{ host_timezone }}</span>
+                </div>
+              </div>
+              <div class="pv-center-card">
+                <div class="pv-week-strip">
+                  <span class="pv-wday">Mon 4</span>
+                  <span class="pv-wday">Tue 5</span>
+                  <span class="pv-wday">Wed 6</span>
+                  <span class="pv-wday active">Thu 7</span>
+                  <span class="pv-wday">Fri 8</span>
+                </div>
+                <div class="pv-slot-grid-4">
+                  <span class="pv-slot">09:30</span>
+                  <span class="pv-slot active">12:30</span>
+                  <span class="pv-slot">13:00</span>
+                  <span class="pv-slot">15:00</span>
+                </div>
+                <div class="pv-form-row">
+                  <span class="pv-input">Sarah Jenkins</span>
+                  <span class="pv-input">sarah@company.com</span>
+                </div>
+                <div class="pv-cta">Confirm Booking</div>
+              </div>
+              <div class="pv-footer" data-pv-footer>Powered by RustCal</div>
+            </div>
+
+            <!-- Miniature Preview C: Studio Sidebar -->
+            <div class="pv-layout pv-sidebar" data-pv-layout="sidebar" style="{% if !is_sidebar %}display: none;{% endif %}">
+              <div class="pv-side-pane">
+                <div>
+                  <div class="pv-brand" style="margin-bottom: 14px;">
+                    <span class="pv-logo-slot"></span>
+                    <span class="pv-brand-name">{{ brand_preview_name }}</span>
+                  </div>
+                  <div class="pv-title" style="color: inherit; font-size: 15px; margin-bottom: 8px;">{{ sample_title }}</div>
+                  <div class="pv-pills-row">
+                    <span class="pv-side-pill mono">{{ sample_duration }} min</span>
+                    <span class="pv-side-pill">Google Meet</span>
+                  </div>
+                  <div class="pv-side-tz mono">{{ host_timezone }}</div>
+                </div>
+                <div class="pv-side-foot" data-pv-footer>Powered by RustCal</div>
+              </div>
+              <div class="pv-main-pane pv-bg-target">
+                <div class="pv-side-box">
+                  <div class="pv-subhead">January 2027 · Thu 07</div>
+                  <div class="pv-slot-grid-4" style="grid-template-columns: repeat(3, 1fr);">
+                    <span class="pv-slot">09:30</span>
+                    <span class="pv-slot active">12:30</span>
+                    <span class="pv-slot">14:00</span>
+                  </div>
+                </div>
+                <div class="pv-side-box">
+                  <div class="pv-form-row">
+                    <span class="pv-input">Sarah Jenkins</span>
+                    <span class="pv-input">sarah@company.com</span>
+                  </div>
+                  <div class="pv-cta" style="margin-top: 8px;">Confirm Booking</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Floating Unsaved-Changes Dock (slides up automatically when any control is edited) -->
+    <div id="appearance-unsaved-bar" class="unsaved-dock" role="status" aria-live="polite" aria-hidden="true">
+      <div class="unsaved-dock-info">
+        <span class="unsaved-pulse-dot" aria-hidden="true"></span>
+        <div>
+          <div class="unsaved-dock-title">Unsaved appearance changes</div>
+          <div class="unsaved-dock-sub">Preview updated — save to publish to your booking pages</div>
+        </div>
+      </div>
+      <div class="unsaved-dock-actions">
+        <button type="button" id="appearance-discard-btn" class="unsaved-discard-btn">Discard</button>
+        <button type="submit" form="appearance-form" class="btn btn-primary unsaved-save-btn">Save Appearance</button>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span>Powered by RustCal</span>
+    <a class="footer-link" href="https://github.com/apoltar/rust-cal" target="_blank" rel="noopener noreferrer">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+      <span>GitHub</span>
+    </a>
+  </footer>
+  <script src="/static/{{ asset_v }}/app.js" defer></script>
+</body>
+</html>

@@ -3,18 +3,368 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ meeting_title }} — {{ host_name }} · RustCal</title>
+  <title>{{ meeting_title }} — {{ host_name }} · {{ brand_display_name }}</title>
   <link rel="stylesheet" href="/static/{{ asset_v }}/app.css">
+  <style>{{ theme_css|safe }}</style>
 </head>
-<body class="page-shell">
+<body class="page-shell guest-page tone-{{ surface_tone }}">
+
+{% if is_theme_centered %}
+  <!-- ==================== THEME 2: MINIMAL CENTERED ==================== -->
+  <header class="centered-header">
+    <a class="brand" href="/{{ meeting_slug }}" style="justify-content: center;">
+      {% if has_custom_logo %}
+      <img class="brand-logo-img lg" src="{{ logo_data_uri }}" alt="{{ brand_display_name }}">
+      {% else if show_monogram %}
+      <span class="brand-mark lg">{{ brand_monogram }}</span>
+      {% endif %}
+      <span>{{ brand_display_name }}</span>
+    </a>
+
+    <h1 class="centered-title">{{ meeting_title }}</h1>
+    {% if !meeting_description.is_empty() %}
+    <p class="centered-desc">{{ meeting_description }}</p>
+    {% endif %}
+
+    <div class="centered-meta-row">
+      <span class="meta-chip mono">{{ duration_minutes }} min</span>
+      <span class="meta-chip">{{ location_label }}</span>
+      <label class="meta-chip meta-tz-chip">
+        <select id="guest-tz-select" name="tz" aria-label="Your timezone" class="mono">
+          {% for tz in timezones %}
+          <option value="{{ tz.name }}" {% if tz.selected %}selected{% endif %}>{{ tz.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    </div>
+    {% if !initial_tz_compare.is_empty() %}
+    <div id="tz-compare-text" data-host="{{ host_name }}" class="mono" style="font-size: 12px; color: var(--on-surface-variant); margin-top: 6px;">
+      {{ initial_tz_compare }}
+    </div>
+    {% endif %}
+  </header>
+
+  <main class="container container-centered">
+    {% if has_burn_link %}
+    <div class="banner banner-warning">
+      <span>Personal invite for <strong>{{ burn_guest_name }}</strong> · Single-use link{% if evening_override %} · Evening hours available{% endif %}</span>
+    </div>
+    {% endif %}
+
+    {% if is_reschedule %}
+    <div class="banner banner-info">
+      <span>Rescheduling booking <strong class="mono">{{ reschedule_ref }}</strong> — pick a new date and time below.</span>
+    </div>
+    {% endif %}
+
+    {% if !error.is_empty() %}
+    <div class="banner banner-error">{{ error }}</div>
+    {% endif %}
+
+    <section class="card centered-card">
+      <!-- Step 1: Compact 7-Day Week Strip -->
+      <div class="centered-section">
+        <div class="month-header" style="margin-bottom: 12px;">
+          <h2 class="card-title" style="margin: 0;">1. Choose a date — {{ month_label }}</h2>
+          <div class="month-nav">
+            <a class="icon-btn" href="{{ prev_week_url }}" aria-label="Previous week">&lsaquo;</a>
+            <a class="icon-btn" href="{{ next_week_url }}" aria-label="Next week">&rsaquo;</a>
+          </div>
+        </div>
+
+        <div class="week-strip">
+          {% for cell in week_cells %}
+            {% if cell.is_selected %}
+            <a class="week-day selected" href="{{ cell.url }}">
+              <span class="week-dow">{{ cell.weekday_label }}</span>
+              <span class="week-num mono">{{ cell.day_num }}</span>
+            </a>
+            {% else if cell.is_available %}
+            <a class="week-day avail" href="{{ cell.url }}">
+              <span class="week-dow">{{ cell.weekday_label }}</span>
+              <span class="week-num mono">{{ cell.day_num }}</span>
+            </a>
+            {% else %}
+            <div class="week-day off">
+              <span class="week-dow">{{ cell.weekday_label }}</span>
+              <span class="week-num mono">{{ cell.day_num }}</span>
+            </div>
+            {% endif %}
+          {% endfor %}
+        </div>
+      </div>
+
+      <!-- Step 2: 4-Column Pill Time Grid -->
+      <div class="centered-section">
+        <div style="display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px; gap: 8px; flex-wrap: wrap;">
+          <h2 class="card-title" style="margin: 0;">2. Available times for {{ selected_date_label }}</h2>
+          <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ slots_count }} slots · {{ guest_timezone }}</span>
+        </div>
+
+        {% if slots.is_empty() %}
+        <div class="banner banner-info" style="margin-bottom: 0;">No open slots on this date. Pick another highlighted day or advance a week.</div>
+        {% else %}
+        <div class="slots-grid slots-grid-4" style="margin-bottom: 0;">
+          {% for slot in slots %}
+          <button
+            type="button"
+            class="slot-pill{% if slot.is_override %} override{% endif %}{% if slot.is_selected %} selected{% endif %}"
+            data-slot-rfc="{{ slot.start_rfc3339 }}"
+            data-guest-time="{{ slot.guest_label }}"
+            data-host-time="{{ slot.host_label }}"
+          >
+            {{ slot.guest_label }}{% if slot.is_override %} · Evening{% endif %}
+          </button>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+
+      <!-- Step 3: Guest Booking Form -->
+      {% if !slots.is_empty() %}
+      <div class="centered-section" style="border-bottom: none; padding-bottom: 0; margin-bottom: 0;">
+        <h2 class="card-title" style="margin: 0 0 12px;">3. Your details</h2>
+        <form method="post" action="/{{ meeting_slug }}/book">
+          <input type="hidden" id="selected-slot-input" name="slot" value="{{ selected_slot_rfc }}">
+          <input type="hidden" name="guest_timezone" value="{{ guest_timezone }}">
+          <input type="hidden" name="burn_token" value="{{ burn_token }}">
+          <input type="hidden" name="reschedule_token" value="{{ reschedule_token }}">
+
+          {% if !is_reschedule %}
+          <div class="grid-2" style="gap: 12px;">
+            <div class="field">
+              <label for="guest_name">Your Name</label>
+              <input id="guest_name" name="guest_name" type="text" required value="{{ prefill_name }}" placeholder="Your name">
+            </div>
+            <div class="field">
+              <label for="guest_email">Email Address</label>
+              <input id="guest_email" name="guest_email" type="email" required value="{{ prefill_email }}" placeholder="you@domain.com">
+            </div>
+          </div>
+          <div class="field">
+            <label for="topic">Agenda / Notes (optional)</label>
+            <textarea id="topic" name="topic" rows="2" placeholder="Share a repo link, agenda, or questions..."></textarea>
+          </div>
+          {% endif %}
+
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px;">
+            <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ selected_date_label }} · {{ duration_minutes }} min</span>
+            <button type="submit" class="btn btn-primary">
+              {% if is_reschedule %}Confirm New Time{% else %}Confirm Booking{% endif %}
+            </button>
+          </div>
+        </form>
+      </div>
+      {% endif %}
+    </section>
+  </main>
+
+  {% if !hide_powered_by %}
+  <footer class="footer" style="max-width: 740px;">
+    <span>Powered by RustCal</span>
+    <a class="footer-link" href="https://github.com/apoltar/rust-cal" target="_blank" rel="noopener noreferrer">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+      <span>GitHub</span>
+    </a>
+  </footer>
+  {% endif %}
+
+{% else if is_theme_sidebar %}
+  <!-- ==================== THEME 3: STUDIO SIDEBAR SPLIT ==================== -->
+  <div class="studio-split">
+    <aside class="studio-sidebar">
+      <div class="studio-sidebar-body">
+        <a class="studio-brand" href="/{{ meeting_slug }}">
+          {% if has_custom_logo %}
+          <img class="brand-logo-img lg studio-logo-frame" src="{{ logo_data_uri }}" alt="{{ brand_display_name }}">
+          {% else if show_monogram %}
+          <span class="studio-monogram">{{ brand_monogram }}</span>
+          {% endif %}
+          <div>
+            <div style="font-family: var(--font-display); font-weight: 700; font-size: 16px;">{{ brand_display_name }}</div>
+            <div class="mono" style="font-size: 12px; opacity: 0.75;">{{ public_domain }}</div>
+          </div>
+        </a>
+
+        <div class="studio-host-row">
+          <div class="studio-avatar">{{ host_initial }}</div>
+          <div>
+            <div style="font-weight: 600; font-size: 15px;">{{ host_name }}</div>
+            <div style="font-size: 12px; opacity: 0.78;">Host · /{{ meeting_slug }}</div>
+          </div>
+        </div>
+
+        <div>
+          <h1 class="studio-meeting-title">{{ meeting_title }}</h1>
+          {% if !meeting_description.is_empty() %}
+          <p class="studio-meeting-desc">{{ meeting_description }}</p>
+          {% endif %}
+        </div>
+
+        <div class="studio-badges">
+          <span class="studio-badge mono">{{ duration_minutes }} min</span>
+          <span class="studio-badge">{{ location_label }}</span>
+        </div>
+
+        <div class="studio-tz-card">
+          <label for="guest-tz-select" style="display: block; font-size: 12px; opacity: 0.85; margin-bottom: 6px;">Your Timezone</label>
+          <select id="guest-tz-select" name="tz" class="studio-tz-select mono">
+            {% for tz in timezones %}
+            <option value="{{ tz.name }}" {% if tz.selected %}selected{% endif %}>{{ tz.name }}</option>
+            {% endfor %}
+          </select>
+          {% if !initial_tz_compare.is_empty() %}
+          <div id="tz-compare-text" data-host="{{ host_name }}" class="mono" style="font-size: 12px; opacity: 0.85; margin-top: 8px;">
+            {{ initial_tz_compare }}
+          </div>
+          {% endif %}
+        </div>
+      </div>
+
+      <div class="studio-sidebar-footer">
+        {% if hide_powered_by %}
+        <span>{{ brand_display_name }}</span>
+        {% else %}
+        <span>Powered by RustCal</span>
+        <a href="https://github.com/apoltar/rust-cal" target="_blank" rel="noopener noreferrer" style="color: inherit; opacity: 0.9;">GitHub &#8599;</a>
+        {% endif %}
+      </div>
+    </aside>
+
+    <main class="studio-canvas">
+      <div class="studio-canvas-inner">
+        {% if has_burn_link %}
+        <div class="banner banner-warning">
+          <span>Personal 1-time invite for <strong>{{ burn_guest_name }}</strong> · Link expires after booking{% if evening_override %} · Evening slots unlocked{% endif %}</span>
+        </div>
+        {% endif %}
+
+        {% if is_reschedule %}
+        <div class="banner banner-info">
+          <span>Rescheduling booking <strong class="mono">{{ reschedule_ref }}</strong> — pick a new date and time below.</span>
+        </div>
+        {% endif %}
+
+        {% if !error.is_empty() %}
+        <div class="banner banner-error">{{ error }}</div>
+        {% endif %}
+
+        <!-- Top Card: Month Calendar + Time Slots -->
+        <section class="card studio-cal-slots-card">
+          <div>
+            <div class="month-header">
+              <h2 class="month-title">{{ month_label }}</h2>
+              <div class="month-nav">
+                <a class="icon-btn" href="{{ prev_month_url }}" aria-label="Previous month">&lsaquo;</a>
+                <a class="icon-btn" href="{{ next_month_url }}" aria-label="Next month">&rsaquo;</a>
+              </div>
+            </div>
+
+            <div class="cal-grid">
+              <div class="cal-dow">Mon</div>
+              <div class="cal-dow">Tue</div>
+              <div class="cal-dow">Wed</div>
+              <div class="cal-dow">Thu</div>
+              <div class="cal-dow">Fri</div>
+              <div class="cal-dow">Sat</div>
+              <div class="cal-dow">Sun</div>
+
+              {% for cell in calendar_cells %}
+                {% if cell.is_empty %}
+                  <div class="cal-day"></div>
+                {% else if cell.is_selected %}
+                  <a class="cal-day avail selected" href="{{ cell.url }}">{{ cell.day_num }}</a>
+                {% else if cell.is_available %}
+                  <a class="cal-day avail" href="{{ cell.url }}">{{ cell.day_num }}</a>
+                {% else %}
+                  <div class="cal-day">{{ cell.day_num }}</div>
+                {% endif %}
+              {% endfor %}
+            </div>
+          </div>
+
+          <div class="studio-slots-col">
+            <div style="display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px;">
+              <h3 style="margin: 0; font-family: var(--font-display); font-size: 16px;">{{ selected_date_label }}</h3>
+              <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ slots_count }} slots</span>
+            </div>
+
+            {% if slots.is_empty() %}
+            <div class="banner banner-info" style="margin-bottom: 0;">No open slots on this date. Pick another highlighted day.</div>
+            {% else %}
+            <div class="slots-grid" style="margin-bottom: 0;">
+              {% for slot in slots %}
+              <button
+                type="button"
+                class="slot-pill{% if slot.is_override %} override{% endif %}{% if slot.is_selected %} selected{% endif %}"
+                data-slot-rfc="{{ slot.start_rfc3339 }}"
+                data-guest-time="{{ slot.guest_label }}"
+                data-host-time="{{ slot.host_label }}"
+              >
+                {{ slot.guest_label }}{% if slot.is_override %} · Evening{% endif %}
+              </button>
+              {% endfor %}
+            </div>
+            {% endif %}
+          </div>
+        </section>
+
+        <!-- Bottom Card: Guest Booking Form -->
+        {% if !slots.is_empty() %}
+        <section class="card" style="margin-bottom: 0;">
+          <form method="post" action="/{{ meeting_slug }}/book">
+            <input type="hidden" id="selected-slot-input" name="slot" value="{{ selected_slot_rfc }}">
+            <input type="hidden" name="guest_timezone" value="{{ guest_timezone }}">
+            <input type="hidden" name="burn_token" value="{{ burn_token }}">
+            <input type="hidden" name="reschedule_token" value="{{ reschedule_token }}">
+
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; gap: 8px; flex-wrap: wrap;">
+              <h2 class="card-title" style="margin: 0;">Your Details</h2>
+              <span class="badge mono">{{ selected_date_label }} · {{ duration_minutes }} min</span>
+            </div>
+
+            {% if !is_reschedule %}
+            <div class="grid-2" style="gap: 12px;">
+              <div class="field">
+                <label for="guest_name">Your Name</label>
+                <input id="guest_name" name="guest_name" type="text" required value="{{ prefill_name }}" placeholder="Your name">
+              </div>
+              <div class="field">
+                <label for="guest_email">Email Address</label>
+                <input id="guest_email" name="guest_email" type="email" required value="{{ prefill_email }}" placeholder="you@domain.com">
+              </div>
+            </div>
+            <div class="studio-submit-row">
+              <div class="field" style="margin: 0; flex: 1;">
+                <label for="topic">Agenda / Notes (optional)</label>
+                <input id="topic" name="topic" type="text" placeholder="Share a repo link, agenda, or questions...">
+              </div>
+              <button type="submit" class="btn btn-primary" style="white-space: nowrap;">Confirm Booking</button>
+            </div>
+            {% else %}
+            <button type="submit" class="btn btn-primary">Confirm New Time</button>
+            {% endif %}
+          </form>
+        </section>
+        {% endif %}
+      </div>
+    </main>
+  </div>
+
+{% else %}
+  <!-- ==================== THEME 1: EDITORIAL SPLIT (DEFAULT 3-COLUMN) ==================== -->
   <header class="topbar">
     <a class="brand" href="/{{ meeting_slug }}">
-      <span class="brand-mark">RC</span>
-      <span>RustCal</span>
+      {% if has_custom_logo %}
+      <img class="brand-logo-img" src="{{ logo_data_uri }}" alt="{{ brand_display_name }}">
+      {% else if show_monogram %}
+      <span class="brand-mark">{{ brand_monogram }}</span>
+      {% endif %}
+      <span>{{ brand_display_name }}</span>
       <span class="slug-pill">/{{ meeting_slug }}</span>
     </a>
     {% if has_burn_link %}
-    <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">1-time invite · #{{ burn_token_short }}</span>
+    <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">Personal invite · #{{ burn_token_short }}</span>
     {% endif %}
   </header>
 
@@ -22,7 +372,7 @@
     {% if has_burn_link %}
     <div class="banner banner-warning">
       <span>
-        Personal 1-time invite for <strong>{{ burn_guest_name }}</strong> · Link expires after booking{% if evening_override %} · Evening slots unlocked{% endif %}
+        Personal invite for <strong>{{ burn_guest_name }}</strong> · Single-use link{% if evening_override %} · Evening hours available{% endif %}
       </span>
     </div>
     {% endif %}
@@ -126,7 +476,7 @@
             data-guest-time="{{ slot.guest_label }}"
             data-host-time="{{ slot.host_label }}"
           >
-            {{ slot.guest_label }}{% if slot.is_override %} · Evening override{% endif %}
+            {{ slot.guest_label }}{% if slot.is_override %} · Evening{% endif %}
           </button>
           {% endfor %}
         </div>
@@ -161,10 +511,17 @@
     </section>
   </main>
 
+  {% if !hide_powered_by %}
   <footer class="footer">
-    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
-    <span>Rust + SQLite</span>
+    <span>Powered by RustCal</span>
+    <a class="footer-link" href="https://github.com/apoltar/rust-cal" target="_blank" rel="noopener noreferrer">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+      <span>GitHub</span>
+    </a>
   </footer>
+  {% endif %}
+{% endif %}
+
   <script src="/static/{{ asset_v }}/app.js" defer></script>
 </body>
 </html>

@@ -12,6 +12,7 @@
     <nav class="admin-nav">
       <a class="nav-tab" href="/admin">Bookings &amp; Links</a>
       <a class="nav-tab" href="/admin/calendars">Calendars &amp; Mode</a>
+      <a class="nav-tab" href="/admin/appearance">Appearance</a>
       <a class="nav-tab active" href="/admin/mcp">MCP &amp; Agent</a>
     </nav>
     <span class="host-status"><span class="dot-green"></span>{{ host_label }}</span>
@@ -21,7 +22,7 @@
     {% if !new_token_raw.is_empty() %}
     <div class="banner banner-warning">
       <div>
-        <strong>New MCP Bearer Token (shown once — stored as SHA-256 hash only):</strong>
+        <strong>New MCP Access Token (shown once — save it in your MCP client config):</strong>
         <div class="mono" style="margin-top: 4px; word-break: break-all;">{{ new_token_raw }}</div>
       </div>
       <button type="button" class="btn btn-sm" data-copy="{{ new_token_raw }}">Copy Token</button>
@@ -128,14 +129,17 @@
 
     <!-- Runtime & Audit Status Bar -->
     <div class="banner banner-info mono" style="font-size: 12px;">
-      <span>Single Rust Binary v{{ version }} · SQLite WAL · Permitted Outbound Hosts: {{ permitted_hosts }}</span>
+      <span>RustCal v{{ version }} · Permitted Outbound Hosts: {{ permitted_hosts }}</span>
       <span>Audit log: {{ denied_outbound_count }} denied calls</span>
     </div>
   </main>
 
   <footer class="footer">
-    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
-    <span>Rust + SQLite</span>
+    <span>Powered by RustCal</span>
+    <a class="footer-link" href="https://github.com/apoltar/rust-cal" target="_blank" rel="noopener noreferrer">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+      <span>GitHub</span>
+    </a>
   </footer>
   <script src="/static/{{ asset_v }}/app.js" defer></script>
 </body>

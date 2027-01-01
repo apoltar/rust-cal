@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Calendars &amp; Working Hours — RustCal</title>
+  <title>Calendars &amp; Mode — RustCal</title>
   <link rel="stylesheet" href="/static/{{ asset_v }}/app.css">
 </head>
 <body class="page-shell">
@@ -12,6 +12,7 @@
     <nav class="admin-nav">
       <a class="nav-tab" href="/admin">Bookings &amp; Links</a>
       <a class="nav-tab active" href="/admin/calendars">Calendars &amp; Mode</a>
+      <a class="nav-tab" href="/admin/appearance">Appearance</a>
       <a class="nav-tab" href="/admin/mcp">MCP &amp; Agent</a>
     </nav>
     <span class="host-status"><span class="dot-green"></span>{{ host_label }}</span>
@@ -26,257 +27,569 @@
     <div class="banner banner-success">{{ flash }}</div>
     {% endif %}
 
-    <!-- Card 1: Connect Google Calendar (Progressive Disclosure — 1 mode at a time) -->
-    <section class="card">
-      <div class="card-header" style="flex-wrap: wrap; align-items: center;">
-        <h1 class="card-title" style="margin: 0;">1. Connect Google Calendar</h1>
-        <div class="seg-control">
-          <a
-            href="/admin/calendars?tab=quick"
-            class="seg-pill{% if active_tab != "google" %} active{% endif %}"
-            data-cal-tab="quick"
-          >Quick Connect · 30 sec (No Google Cloud)</a>
-          <a
-            href="/admin/calendars?tab=google"
-            class="seg-pill{% if active_tab == "google" %} active{% endif %}"
-            data-cal-tab="google"
-          >Full Google Sign-In (Auto Google Meet)</a>
+    <!-- Top Card: Visual 3-Stage "How Your Bookings Work" Pipeline -->
+    <section class="card" aria-label="How your bookings work">
+      <div class="card-header" style="margin-bottom: 14px;">
+        <h1 class="card-title" style="margin: 0;">How Your Bookings Work</h1>
+        <span style="font-size: 13px; color: var(--on-surface-variant);">
+          {% if active_sources_count > 0 %}
+            Multi-calendar conflict sync active
+          {% else %}
+            Connect up to 5 calendars below to avoid double-booking
+          {% endif %}
+        </span>
+      </div>
+
+      <div class="pipeline-grid">
+        <!-- Stage 1: Busy Sync -->
+        <div class="pipeline-stage is-editing" data-stage-card="sync">
+          <div>
+            <div class="pipeline-stage-top">
+              <div>
+                <div class="pipeline-step-label">1. BUSY SYNC</div>
+                <h2 class="pipeline-stage-title">{{ active_sources_count }} / 5 Calendars Active</h2>
+              </div>
+              {% if active_sources_count > 0 %}
+              <span class="badge badge-success">{{ sources_count }} / 5 Connected</span>
+              {% else %}
+              <span class="badge">Not linked</span>
+              {% endif %}
+            </div>
+            <p class="pipeline-stage-meta">
+              {% if sources_count > 0 %}
+                {{ total_busy_events }} busy events · 60s refresh
+                {% if has_write_target %}
+                · Write target: <span class="mono" style="color: var(--on-bg);">{{ write_target_email }}</span>
+                {% endif %}
+              {% else %}
+                Connect Google accounts or iCal (.ics) feeds below
+              {% endif %}
+            </p>
+          </div>
+
+          <div class="pipeline-actions">
+            {% if sources_count > 0 %}
+            <form method="post" action="/admin/calendars/refresh-all" style="margin: 0;">
+              <button type="submit" class="btn btn-xs">Refresh all</button>
+            </form>
+            {% endif %}
+            {% if has_write_target && has_unsynced %}
+            <form method="post" action="/admin/calendars/sync-existing" style="margin: 0;">
+              <button type="submit" class="btn btn-xs">Sync {{ unsynced_count }} pending</button>
+            </form>
+            {% endif %}
+            <a href="#connected-calendars" class="btn btn-xs btn-muted">Manage calendars &#8595;</a>
+          </div>
+        </div>
+
+        <div class="pipeline-arrow" aria-hidden="true">&#8594;</div>
+
+        <!-- Stage 2: Video -->
+        <div class="pipeline-stage{% if open_stage == "video" %} is-editing{% endif %}" data-stage-card="video">
+          <div>
+            <div class="pipeline-stage-top">
+              <div>
+                <div class="pipeline-step-label">2. VIDEO</div>
+                <h2 class="pipeline-stage-title">{{ video_stage_title }}</h2>
+              </div>
+              <span class="badge badge-success">Active</span>
+            </div>
+            <p class="pipeline-stage-meta">
+              {% if video_is_static %}
+              <span class="mono" style="color: var(--on-bg); word-break: break-all;">{{ video_stage_summary }}</span>
+              {% else %}
+              {{ video_stage_summary }}
+              {% endif %}
+            </p>
+          </div>
+
+          <div class="pipeline-actions">
+            {% if video_is_google_meet %}
+            <form method="post" action="/admin/calendars/video" style="margin: 0;">
+              <input type="hidden" name="video_provider" value="jitsi">
+              <button type="submit" class="btn btn-xs">Override: Auto-Jitsi</button>
+            </form>
+            <button type="button" class="btn btn-xs btn-muted" data-open-stage="video">Custom URL</button>
+            {% else if video_is_jitsi %}
+            {% if can_use_google_meet %}
+            <form method="post" action="/admin/calendars/video" style="margin: 0;">
+              <input type="hidden" name="video_provider" value="google_meet">
+              <button type="submit" class="btn btn-xs">Use Auto Google Meet</button>
+            </form>
+            {% endif %}
+            <button type="button" class="btn btn-xs btn-muted" data-open-stage="video">Custom URL</button>
+            {% else %}
+            {% if can_use_google_meet %}
+            <form method="post" action="/admin/calendars/video" style="margin: 0;">
+              <input type="hidden" name="video_provider" value="google_meet">
+              <button type="submit" class="btn btn-xs">Auto Google Meet</button>
+            </form>
+            {% else %}
+            <form method="post" action="/admin/calendars/video" style="margin: 0;">
+              <input type="hidden" name="video_provider" value="jitsi">
+              <button type="submit" class="btn btn-xs">Switch to Auto-Jitsi</button>
+            </form>
+            {% endif %}
+            <button type="button" class="btn btn-xs btn-muted" data-open-stage="video">Edit URL</button>
+            {% endif %}
+          </div>
+        </div>
+
+        <div class="pipeline-arrow" aria-hidden="true">&#8594;</div>
+
+        <!-- Stage 3: Delivery (Invites + Alerts) -->
+        <div class="pipeline-stage{% if open_stage == "delivery" %} is-editing{% endif %}" data-stage-card="delivery">
+          <div>
+            <div class="pipeline-stage-top">
+              <div>
+                <div class="pipeline-step-label">3. DELIVERY</div>
+                <h2 class="pipeline-stage-title">Invites + Alerts</h2>
+              </div>
+              {% if delivery_stage_active %}
+              <span class="badge badge-success">{{ delivery_stage_badge }}</span>
+              {% else %}
+              <span class="badge badge-warning">{{ delivery_stage_badge }}</span>
+              {% endif %}
+            </div>
+            <p class="pipeline-stage-meta">{{ delivery_stage_summary }}</p>
+          </div>
+
+          <div class="pipeline-actions" style="justify-content: space-between;">
+            <span class="pipeline-tg-status{% if telegram_active %} is-on{% endif %}">{{ telegram_status_text }}</span>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <button type="button" class="btn btn-xs" data-open-stage="delivery">Resend / SMTP</button>
+              <button type="button" class="btn btn-xs btn-primary" data-open-stage="delivery">Configure</button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <!-- Tab A: Quick Connect (1 single input) -->
-      <div data-cal-panel="quick" style="{% if active_tab == "google" %}display: none;{% endif %}">
-        <div class="step-box">
-          <div class="step-row">
-            <span class="step-num">1</span>
-            <span style="font-size: 13px;">
-              In Google Calendar Settings, select your calendar, scroll to <strong>Integrate calendar</strong>, and copy <strong>'Secret address in iCal format'</strong>.
-            </span>
-          </div>
-          <a
-            class="btn btn-sm"
-            href="https://calendar.google.com/calendar/u/0/r/settings"
-            target="_blank"
-            rel="noopener"
-          >Open Google Calendar Settings &#8599;</a>
+      <!-- Inline Drawer 2: Configure Video Conferencing -->
+      <div class="pipeline-drawer" data-stage-drawer="video" style="{% if open_stage != "video" %}display: none;{% endif %}">
+        <div class="drawer-header">
+          <div style="font-family: var(--font-display); font-weight: 700; font-size: 14px;">Configure Video Conferencing</div>
+          <button type="button" class="btn btn-xs btn-ghost" data-close-stage>Close &#10005;</button>
         </div>
 
-        <form method="post" action="/admin/calendars/quick-connect">
-          <div class="connect-row">
-            <span class="step-num">2</span>
-            <input
-              name="ics_busy_url"
-              type="url"
-              value="{{ ics_busy_url }}"
-              placeholder="Paste your secret .ics link..."
-              style="flex: 1;"
-            >
-            <button type="submit" class="btn btn-primary" style="white-space: nowrap;">Connect &amp; Test</button>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;">
+          {% if can_use_google_meet %}
+          <form method="post" action="/admin/calendars/video" style="margin: 0;">
+            <input type="hidden" name="video_provider" value="google_meet">
+            <button type="submit" class="btn btn-sm{% if video_is_google_meet %} btn-primary{% endif %}">Auto Google Meet (Recommended)</button>
+          </form>
+          {% endif %}
+          <form method="post" action="/admin/calendars/video" style="margin: 0;">
+            <input type="hidden" name="video_provider" value="jitsi">
+            <button type="submit" class="btn btn-sm{% if video_is_jitsi %} btn-primary{% endif %}">Auto-Jitsi Room (0 setup)</button>
+          </form>
+        </div>
+
+        <form method="post" action="/admin/calendars/video">
+          <input type="hidden" name="video_provider" value="static">
+          <label for="static_video_url" style="display: block; font-size: 12px; font-weight: 500; color: var(--on-surface-variant); margin-bottom: 6px;">
+            Or use a Personal Static Meeting URL (Zoom / Google Meet / Whereby)
+          </label>
+          <div class="connect-row" style="margin-bottom: 0;">
+            <input id="static_video_url" name="static_video_url" type="url" value="{{ static_video_url }}" placeholder="https://meet.google.com/xxx-xxxx-xxx or https://zoom.us/j/..." style="flex: 1;">
+            <button type="submit" class="btn btn-primary btn-sm" style="white-space: nowrap;">Save Custom URL</button>
           </div>
         </form>
-
-        {% if ics_connected %}
-        <div>
-          <span class="badge badge-success">
-            Connected · Busy times synced automatically ({{ ics_cached_count }} events cached)
-          </span>
-        </div>
-        {% endif %}
       </div>
 
-      <!-- Tab B: Full Google Sign-In (Agent-assisted + collapsed manual keys) -->
-      <div data-cal-panel="google" style="{% if active_tab != "google" %}display: none;{% endif %}">
-        <div class="agent-inset">
-          <div style="flex: 1; min-width: 240px;">
-            <div style="font-family: var(--font-display); font-weight: 700; font-size: 15px; margin-bottom: 4px;">
-              Set up with your AI Agent (1 min)
-            </div>
-            <div style="font-size: 13px; color: var(--on-surface-variant);">
-              Let your coding agent (Claude / Cursor / Antigravity) configure Google Calendar OAuth for <span class="mono">{{ public_domain }}</span> without manual Google Cloud Console hunting.
-            </div>
-          </div>
-          <button type="button" class="btn btn-primary" data-copy="{{ agent_oauth_prompt }}">Copy Agent Setup Prompt</button>
+      <!-- Inline Drawer 3: Configure Delivery (Telegram with AI Agent Prompt + Resend/SMTP Email) -->
+      <div class="pipeline-drawer" data-stage-drawer="delivery" style="{% if open_stage != "delivery" %}display: none;{% endif %}">
+        <div class="drawer-header">
+          <div style="font-family: var(--font-display); font-weight: 700; font-size: 14px;">Configure Invites &amp; Instant Alerts</div>
+          <button type="button" class="btn btn-xs btn-ghost" data-close-stage>Close &#10005;</button>
         </div>
 
-        <details class="disclosure" style="margin-bottom: 16px;">
-          <summary>Or enter Google Client ID &amp; Secret manually &#9662;</summary>
-          <div class="disclosure-body">
-            <form method="post" action="/admin/calendars/advanced">
-              <div class="grid-2" style="gap: 12px;">
+        <!-- Telegram AI Agent Setup Prompt -->
+        <div class="agent-inset">
+          <div style="flex: 1; min-width: 240px;">
+            <div style="font-family: var(--font-display); font-weight: 700; font-size: 14px; margin-bottom: 3px;">
+              Set up Telegram Bot with your AI Agent (1 min)
+            </div>
+            <div style="font-size: 13px; color: var(--on-surface-variant);">
+              Copy this prompt to let your agent guide <span class="mono">@BotFather</span>, auto-detect your numeric <span class="mono">chat_id</span>, and verify instant pings.
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" data-copy="{{ agent_telegram_prompt }}">Copy Telegram Agent Prompt</button>
+        </div>
+
+        <form method="post" action="/admin/calendars/notifications">
+          <div class="grid-2" style="gap: 16px;">
+            <!-- Telegram Column -->
+            <div class="drawer-subbox">
+              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+                <strong style="font-family: var(--font-display); font-size: 14px;">Telegram Instant Ping</strong>
+                {% if telegram_active %}
+                <span class="badge badge-success">Active</span>
+                {% else %}
+                <span class="badge">Optional</span>
+                {% endif %}
+              </div>
+              <div class="field">
+                <label for="telegram_bot_token">Bot Token {% if has_telegram_token %}(saved — leave blank to keep){% endif %}</label>
+                <input id="telegram_bot_token" name="telegram_bot_token" type="password" placeholder="123456789:AAH...">
+              </div>
+              <div class="field">
+                <label for="telegram_chat_id">Chat ID <span style="font-weight: 400;">(optional — auto-detected after /start)</span></label>
+                <input id="telegram_chat_id" name="telegram_chat_id" type="text" value="{{ telegram_chat_id }}" placeholder="Auto-detect on Test Ping">
+              </div>
+              <label class="checkbox-row" style="margin-bottom: 12px;">
+                <input type="checkbox" name="telegram_enabled" value="1" {% if telegram_enabled %}checked{% endif %}>
+                <span>Enable instant Telegram ping on new &amp; cancelled bookings</span>
+              </label>
+              <button type="submit" formaction="/admin/calendars/telegram-test" class="btn btn-sm">Auto-Detect Chat ID &amp; Test Ping</button>
+            </div>
+
+            <!-- Email Column -->
+            <div class="drawer-subbox">
+              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+                <strong style="font-family: var(--font-display); font-size: 14px;">Custom Email Invites (Resend / SMTP)</strong>
+                {% if email_configured %}
+                <span class="badge badge-success">{{ email_status_label }}</span>
+                {% else if google_invites_active %}
+                <span class="badge badge-success">Google Invites On</span>
+                {% else %}
+                <span class="badge">Optional</span>
+                {% endif %}
+              </div>
+              {% if google_invites_active %}
+              <p style="margin: 0 0 10px; font-size: 12px; color: var(--on-surface-variant);">
+                Google Calendar already emails invites to both guest and <span class="mono">{{ effective_email }}</span>. Add Resend or SMTP only if you also want custom-domain emails.
+              </p>
+              {% endif %}
+              <div class="grid-2" style="gap: 10px;">
                 <div class="field" style="margin: 0;">
-                  <label for="google_client_id">Google OAuth Client ID</label>
-                  <input id="google_client_id" name="google_client_id" type="text" value="{{ google_client_id }}" placeholder="xxxx.apps.googleusercontent.com">
+                  <label for="host_email">Owner Email</label>
+                  <input id="host_email" name="host_email" type="email" value="{{ host_email }}" placeholder="alex@example.com">
                 </div>
                 <div class="field" style="margin: 0;">
-                  <label for="google_client_secret">Google OAuth Client Secret {% if has_google_secret %}(saved){% endif %}</label>
-                  <input id="google_client_secret" name="google_client_secret" type="password" placeholder="GOCSPX-...">
+                  <label for="smtp_from">From Address</label>
+                  <input id="smtp_from" name="smtp_from" type="text" value="{{ smtp_from }}" placeholder="RustCal <meet@yourdomain.com>">
+                </div>
+                <div class="field" style="margin: 0;">
+                  <label for="resend_api_key">Resend API Key {% if has_resend_key %}(saved){% endif %}</label>
+                  <input id="resend_api_key" name="resend_api_key" type="password" placeholder="re_...">
+                </div>
+                <div class="field" style="margin: 0;">
+                  <label for="smtp_url">Or SMTP URL {% if has_smtp_url %}(saved){% endif %}</label>
+                  <input id="smtp_url" name="smtp_url" type="password" placeholder="smtps://user:pass@smtp.gmail.com">
                 </div>
               </div>
-              <input type="hidden" name="google_calendar_id" value="{{ google_calendar_id }}">
-              <input type="hidden" name="google_write_sync" value="1">
-              <input type="hidden" name="google_auto_meet" value="1">
-              <input type="hidden" name="activate" value="1">
-              <div style="margin-top: 12px;">
-                <button type="submit" class="btn btn-primary btn-sm">Save Credentials</button>
+            </div>
+          </div>
+
+          <div style="display: flex; justify-content: flex-end; margin-top: 14px;">
+            <button type="submit" class="btn btn-primary btn-sm">Save Delivery Settings</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Middle Card: Connected Calendars (Up to 5 simultaneous Google + iCal sources) -->
+    <section id="connected-calendars" class="card" aria-label="Connected calendars">
+      <div class="card-header" style="margin-bottom: 14px; align-items: center;">
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+          <h2 class="card-title" style="margin: 0;">Connected Calendars</h2>
+          <span class="badge mono">{{ sources_count }} of 5 slots used</span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          {% if sources_count > 0 %}
+          <form method="post" action="/admin/calendars/refresh-all" style="margin: 0;">
+            <button type="submit" class="btn btn-sm">Refresh all</button>
+          </form>
+          {% endif %}
+        </div>
+      </div>
+
+      {% if sources.is_empty() %}
+      <div class="cal-empty-box">
+        <div style="font-weight: 600; margin-bottom: 4px;">No calendars connected yet</div>
+        <div style="font-size: 13px; color: var(--on-surface-variant);">
+          Connect up to 5 calendars (Google accounts, Apple iCloud, Outlook / 365, or Proton .ics feeds) to check all busy times simultaneously.
+        </div>
+      </div>
+      {% else %}
+      <div class="divided-list" style="margin-bottom: 14px;">
+        {% for src in sources %}
+        <div class="cal-source-row">
+          <div class="cal-source-left">
+            <span class="cal-code-tile{% if src.is_google %} is-google{% endif %} mono">{{ src.badge_code }}</span>
+            <div style="min-width: 0;">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <strong style="font-family: var(--font-display); font-size: 14px;">{{ src.label }}</strong>
+                {% if src.is_write_target %}
+                <span class="badge badge-success" style="font-size: 11px;">Primary Write + Auto Meet</span>
+                {% else if !src.is_google %}
+                <span class="badge" style="font-size: 11px;">Read-only conflict check</span>
+                {% endif %}
               </div>
+              <div class="mono" style="font-size: 12px; color: var(--on-surface-variant); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ src.meta_line }}</div>
+              {% if !src.last_error.is_empty() %}
+              <div style="font-size: 12px; color: var(--error); margin-top: 2px;">Sync issue: {{ src.last_error }}</div>
+              {% endif %}
+            </div>
+          </div>
+
+          <div class="cal-source-actions">
+            <form method="post" action="/admin/calendars/sources/{{ src.id }}/toggle" style="margin: 0;">
+              <button type="submit" class="conflict-toggle-btn{% if src.check_conflicts %} is-on{% endif %}">
+                <span class="mini-switch" aria-hidden="true"><span></span></span>
+                <span>Check conflicts: {% if src.check_conflicts %}ON{% else %}OFF{% endif %}</span>
+              </button>
+            </form>
+
+            {% if src.is_google && !src.is_write_target %}
+            <form method="post" action="/admin/calendars/sources/{{ src.id }}/write-target" style="margin: 0;">
+              <button type="submit" class="btn btn-xs">Set as Write Target</button>
+            </form>
+            {% endif %}
+
+            <form method="post" action="/admin/calendars/sources/{{ src.id }}/delete" style="margin: 0;">
+              <button type="submit" class="btn btn-xs btn-danger">Remove</button>
             </form>
           </div>
-        </details>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
 
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
-          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <a class="btn btn-primary" href="/admin/google/connect">Sign in with Google</a>
-            {% if google_connected %}
-            <span class="badge badge-success">{{ google_account_email }} · Connected · {{ google_cached_count }} busy events synced · Auto-creating unique Google Meet links</span>
-            {% else if google_creds_saved %}
-            <span class="badge badge-warning">Credentials saved · Ready to sign in</span>
+      <!-- Add Calendar Dashed Bar -->
+      <div class="add-cal-bar">
+        <div class="add-cal-top">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <strong style="font-size: 13px;">Add Calendar</strong>
+            <span class="mono" style="font-size: 12px; color: var(--primary); font-weight: 500;">{{ remaining_slots }} of 5 remaining</span>
+          </div>
+
+          <details id="oauth-creds-details" class="disclosure" style="margin-top: 0;" {% if open_oauth_details %}open{% endif %}>
+            <summary style="font-size: 12px; color: var(--on-surface-variant);">
+              &#9662; OAuth Credentials &amp; AI Agent Prompt
+            </summary>
+            <div class="disclosure-body" style="margin-top: 10px;">
+              <div class="agent-inset" style="margin-bottom: 12px;">
+                <div style="flex: 1; min-width: 220px;">
+                  <div style="font-family: var(--font-display); font-weight: 700; font-size: 13px; margin-bottom: 2px;">
+                    Set up Google OAuth with your AI Agent (1 min)
+                  </div>
+                  <div style="font-size: 12px; color: var(--on-surface-variant);">
+                    Let your coding agent configure Google Calendar OAuth for <span class="mono">{{ public_domain }}</span> once — then connect multiple Google accounts in 1 click.
+                  </div>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" data-copy="{{ agent_oauth_prompt }}">Copy Agent Setup Prompt</button>
+              </div>
+
+              <form method="post" action="/admin/calendars/advanced">
+                <div class="grid-2" style="gap: 10px;">
+                  <div class="field" style="margin: 0;">
+                    <label for="google_client_id">Google OAuth Client ID</label>
+                    <input id="google_client_id" name="google_client_id" type="text" value="{{ google_client_id }}" placeholder="xxxx.apps.googleusercontent.com">
+                  </div>
+                  <div class="field" style="margin: 0;">
+                    <label for="google_client_secret">Google OAuth Client Secret {% if has_google_secret %}(saved — leave blank to keep){% endif %}</label>
+                    <input id="google_client_secret" name="google_client_secret" type="password" placeholder="GOCSPX-...">
+                  </div>
+                </div>
+                <input type="hidden" name="google_calendar_id" value="{{ google_calendar_id }}">
+                <input type="hidden" name="google_write_sync" value="1">
+                <input type="hidden" name="google_auto_meet" value="1">
+                <input type="hidden" name="activate" value="1">
+                <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px;">
+                  <button type="submit" class="btn btn-sm">Save Credentials</button>
+                  {% if google_creds_saved %}
+                  <span class="badge badge-success">Credentials saved</span>
+                  {% endif %}
+                </div>
+              </form>
+            </div>
+          </details>
+        </div>
+
+        {% if can_add_more %}
+        <div class="add-cal-controls">
+          {% if google_creds_saved %}
+          <a class="btn btn-primary btn-sm" href="/admin/google/connect" style="white-space: nowrap;">+ Connect Google Account</a>
+          {% else %}
+          <button type="button" class="btn btn-primary btn-sm" id="open-oauth-creds-btn" style="white-space: nowrap;">+ Connect Google Account</button>
+          {% endif %}
+
+          <form method="post" action="/admin/calendars/sources/ics" class="add-ics-inline-form">
+            <span style="font-size: 12px; font-weight: 500; white-space: nowrap;">+ Add iCal / .ics URL</span>
+            <input name="label" type="text" placeholder="Label (e.g. iCloud, Proton)" style="width: 170px;">
+            <input name="ics_url" type="url" required placeholder="https://...ics (Apple, Outlook 365, Proton, or Google)" class="mono" style="flex: 1; min-width: 200px; font-size: 12px;">
+            <button type="submit" class="btn btn-sm" style="white-space: nowrap;">Add Feed</button>
+          </form>
+        </div>
+        {% else %}
+        <p style="margin: 0; font-size: 13px; color: var(--on-surface-variant);">
+          All 5 calendar slots are in use. Remove a calendar above to connect another one.
+        </p>
+        {% endif %}
+      </div>
+    </section>
+
+    <!-- Bottom Card: Segmented Weekly Schedule & Timezone Workspace -->
+    <section class="card" aria-label="Weekly schedule and timezone workspace">
+      <div class="workspace-topbar">
+        <div class="seg-control" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="seg-pill{% if schedule_tab != "overrides" %} active{% endif %}"
+            data-sched-tab="hours"
+          >Working Hours</button>
+          <button
+            type="button"
+            role="tab"
+            class="seg-pill{% if schedule_tab == "overrides" %} active{% endif %}"
+            data-sched-tab="overrides"
+          >Date Overrides{% if overrides_count > 0 %} ({{ overrides_count }}){% endif %}</button>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+          <span class="mono" style="font-size: 13px; color: var(--on-surface-variant);">{{ host_timezone }}</span>
+          <button
+            id="save-hours-btn"
+            type="submit"
+            form="schedule-form"
+            class="btn btn-primary"
+            style="{% if schedule_tab == "overrides" %}display: none;{% endif %}"
+          >Save</button>
+        </div>
+      </div>
+
+      <!-- Tab 1: Working Hours + Timezone & Guardrails -->
+      <div data-sched-panel="hours" style="{% if schedule_tab == "overrides" %}display: none;{% endif %}">
+        <form id="schedule-form" method="post" action="/admin/availability">
+          <div class="schedule-workspace-grid">
+            <!-- Left: 7-Day Vertical Schedule -->
+            <div class="schedule-list">
+              {% for day in days %}
+              <div class="schedule-row{% if !day.enabled %} is-off{% endif %}" data-day-row>
+                <label class="toggle-switch">
+                  <input type="checkbox" name="day_{{ day.weekday }}_enabled" value="1" {% if day.enabled %}checked{% endif %}>
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <span class="switch-day-label">{{ day.label }}</span>
+                </label>
+
+                <div class="schedule-times">
+                  <input class="time-input" type="text" name="day_{{ day.weekday }}_start" value="{{ day.start_time }}" pattern="[0-2][0-9]:[0-5][0-9]" aria-label="{{ day.label }} start">
+                  <span style="color: var(--on-surface-variant);">–</span>
+                  <input class="time-input" type="text" name="day_{{ day.weekday }}_end" value="{{ day.end_time }}" pattern="[0-2][0-9]:[0-5][0-9]" aria-label="{{ day.label }} end">
+                </div>
+                <span class="schedule-off-label mono">Unavailable</span>
+              </div>
+              {% endfor %}
+            </div>
+
+            <!-- Right: Focused Timezone & Guardrails Panel -->
+            <div class="guardrails-panel">
+              <h2 class="card-title" style="margin: 0 0 14px;">Timezone &amp; Guardrails</h2>
+
+              <div class="field">
+                <label for="host_timezone">Host Timezone</label>
+                <select id="host_timezone" name="host_timezone" class="mono">
+                  {% for tz in timezones %}
+                  <option value="{{ tz.name }}" {% if tz.selected %}selected{% endif %}>{{ tz.name }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="buffer_minutes">Buffer between meetings</label>
+                <select id="buffer_minutes" name="buffer_minutes" class="mono">
+                  {% for opt in buffer_options %}
+                  <option value="{{ opt.value }}" {% if opt.selected %}selected{% endif %}>{{ opt.label }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="daily_cap">Daily booking cap</label>
+                <select id="daily_cap" name="daily_cap" class="mono">
+                  {% for opt in cap_options %}
+                  <option value="{{ opt.value }}" {% if opt.selected %}selected{% endif %}>{{ opt.label }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+
+              <p style="margin: 4px 0 0; font-size: 13px; color: var(--on-surface-variant); line-height: 1.45;">
+                Personal invite links with evening hours enabled can offer slots from 18:00 to 21:00.
+              </p>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <!-- Tab 2: Date Overrides (Manual Time-Off & Focus Blocks) -->
+      <div data-sched-panel="overrides" style="{% if schedule_tab != "overrides" %}display: none;{% endif %}">
+        <div class="schedule-workspace-grid">
+          <div>
+            {% if overrides.is_empty() %}
+            <div class="guardrails-panel" style="text-align: center; padding: 28px 18px;">
+              <div style="font-weight: 600; margin-bottom: 4px;">No date overrides set</div>
+              <div style="font-size: 13px; color: var(--on-surface-variant);">
+                Block specific days off, flights, or deep-work sessions on the right.
+              </div>
+            </div>
             {% else %}
-            <span class="badge">Not connected yet</span>
+            <div class="schedule-list">
+              {% for ov in overrides %}
+              <div class="schedule-row">
+                <div>
+                  <div style="font-weight: 600; font-size: 14px;">{{ ov.title }}</div>
+                  <div class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ ov.window_label }}</div>
+                </div>
+                <form method="post" action="/admin/availability/overrides/{{ ov.id }}/delete" style="margin: 0;">
+                  <button type="submit" class="btn btn-xs btn-danger">Remove</button>
+                </form>
+              </div>
+              {% endfor %}
+            </div>
             {% endif %}
           </div>
 
-          {% if google_connected %}
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-            <form method="post" action="/admin/calendars/google-refresh" style="margin: 0;">
-              <button type="submit" class="btn btn-sm">Refresh Busy Times</button>
-            </form>
-            <form method="post" action="/admin/calendars/sync-existing" style="margin: 0;">
-              <button type="submit" class="btn btn-sm">Sync {{ unsynced_count }} existing SQLite bookings</button>
-            </form>
-          </div>
-          {% endif %}
-        </div>
-      </div>
-
-      <p class="card-footnote">
-        Bookings live safely in local SQLite — switch modes anytime with zero lost meetings.
-      </p>
-    </section>
-
-    <!-- Card 2: Video Room & Email Invites (Clean 1-row summary, secrets collapsed) -->
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title" style="margin: 0;">2. Video Room &amp; Email Invites</h2>
-      </div>
-
-      <div class="video-notif-row">
-        <form method="post" action="/admin/calendars/video" style="margin: 0; display: flex; flex-direction: column; gap: 10px;">
-          <input type="hidden" id="video-mode-input" name="simple_video_mode" value="{{ simple_video_mode }}">
-          <div class="seg-control">
-            <button
-              type="button"
-              class="seg-pill{% if simple_video_mode != "static" %} active{% endif %}"
-              data-video-mode="jitsi"
-            >Auto Video Room (Jitsi · 0 setup)</button>
-            <button
-              type="button"
-              class="seg-pill{% if simple_video_mode == "static" %} active{% endif %}"
-              data-video-mode="static"
-            >My Personal Link (Meet / Zoom)</button>
-          </div>
-          <div id="personal-link-wrap" style="display: {% if simple_video_mode == "static" %}flex{% else %}none{% endif %}; gap: 8px; align-items: center;">
-            <input name="static_video_url" type="url" value="{{ static_video_url }}" placeholder="https://meet.google.com/xxx-xxxx-xxx" style="min-width: 260px;">
-            <button type="submit" class="btn btn-primary btn-sm">Save Link</button>
-          </div>
-        </form>
-
-        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-          <span style="font-size: 13px; color: var(--on-surface-variant);">
-            Invites sent to <span class="mono" style="color: var(--on-bg);">{{ effective_email }}</span>
-          </span>
-          {% if email_configured %}
-          <span class="badge badge-success">{{ email_status_label }}</span>
-          {% else %}
-          <span class="badge">{{ email_status_label }}</span>
-          {% endif %}
-        </div>
-      </div>
-
-      <details class="disclosure disclosure-btn" style="margin-top: 14px;">
-        <summary>Configure Email / Telegram &#9662;</summary>
-        <div class="disclosure-body">
-          <form method="post" action="/admin/calendars/notifications">
-            <div class="grid-2" style="gap: 12px;">
-              <div class="field" style="margin: 0;">
-                <label for="host_email">Owner Notification Email</label>
-                <input id="host_email" name="host_email" type="email" value="{{ host_email }}" placeholder="alexey@example.com">
+          <div class="guardrails-panel">
+            <h2 class="card-title" style="margin: 0 0 12px;">Block Date or Focus Window</h2>
+            <form method="post" action="/admin/availability/overrides">
+              <div class="field">
+                <label for="ov_date">Date ({{ host_timezone }})</label>
+                <input id="ov_date" name="date" type="date" required value="{{ default_override_date }}" class="mono">
               </div>
-              <div class="field" style="margin: 0;">
-                <label for="smtp_from">From Address</label>
-                <input id="smtp_from" name="smtp_from" type="text" value="{{ smtp_from }}" placeholder="RustCal <meet@yourdomain.com>">
-              </div>
-              <div class="field" style="margin: 0;">
-                <label for="resend_api_key">Resend API Key {% if has_resend_key %}(saved — leave blank to keep){% endif %}</label>
-                <input id="resend_api_key" name="resend_api_key" type="password" placeholder="re_...">
-              </div>
-              <div class="field" style="margin: 0;">
-                <label for="smtp_url">Or SMTP URL {% if has_smtp_url %}(saved — leave blank to keep){% endif %}</label>
-                <input id="smtp_url" name="smtp_url" type="password" placeholder="smtps://user:app-password@smtp.gmail.com">
-              </div>
-              <div class="field" style="margin: 0;">
-                <label for="telegram_bot_token">Telegram Bot Token {% if has_telegram_token %}(saved){% endif %}</label>
-                <input id="telegram_bot_token" name="telegram_bot_token" type="password" placeholder="123456:ABC...">
-              </div>
-              <div class="field" style="margin: 0;">
-                <label for="telegram_chat_id">Telegram Chat ID</label>
-                <input id="telegram_chat_id" name="telegram_chat_id" type="text" value="{{ telegram_chat_id }}" placeholder="123456789">
-              </div>
-            </div>
-            <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 14px; flex-wrap: wrap; gap: 10px;">
-              <label class="checkbox-row">
-                <input type="checkbox" name="telegram_enabled" value="1" {% if telegram_enabled %}checked{% endif %}>
-                <span>Enable instant Telegram ping on new bookings</span>
+              <label class="checkbox-row" style="margin-bottom: 12px;">
+                <input id="ov_all_day" type="checkbox" name="all_day" value="1">
+                <span>Block entire day</span>
               </label>
-              <button type="submit" class="btn btn-primary btn-sm">Save Notification Settings</button>
-            </div>
-          </form>
-        </div>
-      </details>
-    </section>
-
-    <!-- Card 3: Weekly Working Hours -->
-    <section class="card">
-      <form method="post" action="/admin/availability">
-        <div class="card-header" style="flex-wrap: wrap;">
-          <div>
-            <h2 class="card-title">3. Weekly Working Hours</h2>
-            <p class="card-subtitle">Default schedule in {{ host_timezone }}. Burn-link overrides apply on top.</p>
-          </div>
-          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <label style="font-size: 12px; color: var(--on-surface-variant);">
-              Buffer (min)
-              <input type="number" name="buffer_minutes" value="{{ buffer_minutes }}" min="0" max="120" style="width: 72px; margin-left: 4px;">
-            </label>
-            <label style="font-size: 12px; color: var(--on-surface-variant);">
-              Daily cap
-              <input type="number" name="daily_cap" value="{{ daily_cap }}" min="1" max="50" style="width: 68px; margin-left: 4px;">
-            </label>
-            <button type="submit" class="btn btn-primary">Save Hours</button>
+              <div id="ov_time_row" class="grid-2" style="gap: 10px; margin-bottom: 12px;">
+                <div class="field" style="margin: 0;">
+                  <label for="ov_start">From</label>
+                  <input id="ov_start" name="start_time" type="text" value="13:00" pattern="[0-2][0-9]:[0-5][0-9]" class="mono">
+                </div>
+                <div class="field" style="margin: 0;">
+                  <label for="ov_end">To</label>
+                  <input id="ov_end" name="end_time" type="text" value="17:00" pattern="[0-2][0-9]:[0-5][0-9]" class="mono">
+                </div>
+              </div>
+              <div class="field">
+                <label for="ov_title">Label (optional)</label>
+                <input id="ov_title" name="title" type="text" placeholder="Deep work / Out of office">
+              </div>
+              <button type="submit" class="btn btn-primary btn-full">Add Date Override</button>
+            </form>
           </div>
         </div>
-
-        <div class="avail-grid">
-          {% for day in days %}
-          <div class="avail-day{% if !day.enabled %} disabled{% endif %}">
-            <label class="checkbox-row" style="font-weight: 500;">
-              <input type="checkbox" name="day_{{ day.weekday }}_enabled" value="1" {% if day.enabled %}checked{% endif %}>
-              <span>{{ day.label }}</span>
-            </label>
-            <div class="time-pair">
-              <input class="time-input" type="text" name="day_{{ day.weekday }}_start" value="{{ day.start_time }}" pattern="[0-2][0-9]:[0-5][0-9]">
-              <span>–</span>
-              <input class="time-input" type="text" name="day_{{ day.weekday }}_end" value="{{ day.end_time }}" pattern="[0-2][0-9]:[0-5][0-9]">
-            </div>
-          </div>
-          {% endfor %}
-        </div>
-      </form>
+      </div>
     </section>
   </main>
 
   <footer class="footer">
-    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
-    <span>Rust + SQLite</span>
+    <span>Powered by RustCal</span>
+    <a class="footer-link" href="https://github.com/apoltar/rust-cal" target="_blank" rel="noopener noreferrer">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+      <span>GitHub</span>
+    </a>
   </footer>
   <script src="/static/{{ asset_v }}/app.js" defer></script>
 </body>

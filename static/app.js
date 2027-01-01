@@ -54,7 +54,7 @@
     });
   });
 
-  // 3. One-click copy buttons
+  // 3. One-click copy buttons + auto-copy for freshly created personal invite links
   document.querySelectorAll("[data-copy]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       var text = btn.getAttribute("data-copy") || "";
@@ -73,6 +73,23 @@
       }
     });
   });
+
+  var autoCopyBanner = document.querySelector("[data-auto-copy]");
+  if (autoCopyBanner && navigator.clipboard && navigator.clipboard.writeText) {
+    var autoUrl = autoCopyBanner.getAttribute("data-auto-copy") || "";
+    if (autoUrl) {
+      navigator.clipboard.writeText(autoUrl).catch(function () {});
+    }
+  }
+
+  var openOauthBtn = document.getElementById("open-oauth-creds-btn");
+  var oauthDetails = document.getElementById("oauth-creds-details");
+  if (openOauthBtn && oauthDetails) {
+    openOauthBtn.addEventListener("click", function () {
+      oauthDetails.open = true;
+      oauthDetails.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
 
   // 4. MCP config snippet tabs
   var codeTabs = document.querySelectorAll("[data-mcp-tab]");
@@ -108,40 +125,822 @@
     });
   });
 
-  // 6. Calendar Quick Connect / Google OAuth tab toggle & Personal Video Room reveal
-  document.querySelectorAll("[data-cal-tab]").forEach(function (tab) {
-    tab.addEventListener("click", function (e) {
-      e.preventDefault();
-      var target = tab.getAttribute("data-cal-tab");
-      document.querySelectorAll("[data-cal-tab]").forEach(function (t) {
-        t.classList.toggle("active", t === tab);
+  // 6. Option C Pipeline Stage Drawers, Sync Subtabs & Segmented Schedule Workspace
+  var activeStageKey = "";
+  function setOpenStage(stageKey) {
+    activeStageKey = stageKey || "";
+    var drawerTarget =
+      stageKey === "sync-google" || stageKey === "sync-ics" ? "sync" : stageKey;
+
+    document.querySelectorAll("[data-stage-drawer]").forEach(function (drawer) {
+      var show = drawer.getAttribute("data-stage-drawer") === drawerTarget;
+      drawer.style.display = show ? "block" : "none";
+    });
+    document.querySelectorAll("[data-stage-card]").forEach(function (card) {
+      card.classList.toggle(
+        "is-editing",
+        card.getAttribute("data-stage-card") === drawerTarget
+      );
+    });
+
+    if (stageKey === "sync-google" || stageKey === "sync-ics") {
+      var sub = stageKey === "sync-ics" ? "ics" : "google";
+      document.querySelectorAll("[data-sync-subtab]").forEach(function (t) {
+        t.classList.toggle("active", t.getAttribute("data-sync-subtab") === sub);
       });
-      document.querySelectorAll("[data-cal-panel]").forEach(function (panel) {
-        panel.style.display =
-          panel.getAttribute("data-cal-panel") === target ? "block" : "none";
+      document.querySelectorAll("[data-sync-panel]").forEach(function (p) {
+        p.style.display = p.getAttribute("data-sync-panel") === sub ? "block" : "none";
       });
-      if (window.history && window.history.replaceState) {
-        window.history.replaceState(null, "", "/admin/calendars?tab=" + target);
+    }
+  }
+
+  document.querySelectorAll("[data-open-stage]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var target = btn.getAttribute("data-open-stage") || "";
+      if (activeStageKey === target) {
+        setOpenStage("");
+      } else {
+        setOpenStage(target);
       }
     });
   });
 
-  var personalLinkWrap = document.getElementById("personal-link-wrap");
-  var videoModeInput = document.getElementById("video-mode-input");
-  document.querySelectorAll("[data-video-mode]").forEach(function (pill) {
-    pill.addEventListener("click", function () {
-      var mode = pill.getAttribute("data-video-mode") || "jitsi";
-      document.querySelectorAll("[data-video-mode]").forEach(function (p) {
-        p.classList.toggle("active", p === pill);
+  document.querySelectorAll("[data-close-stage]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      setOpenStage("");
+    });
+  });
+
+  document.querySelectorAll("[data-sync-subtab]").forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      var sub = tab.getAttribute("data-sync-subtab") || "google";
+      setOpenStage(sub === "ics" ? "sync-ics" : "sync-google");
+    });
+  });
+
+  // Segmented tabs: Working Hours vs Date Overrides
+  var saveHoursBtn = document.getElementById("save-hours-btn");
+  document.querySelectorAll("[data-sched-tab]").forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      var target = tab.getAttribute("data-sched-tab") || "hours";
+      document.querySelectorAll("[data-sched-tab]").forEach(function (t) {
+        t.classList.toggle("active", t === tab);
       });
-      if (videoModeInput) videoModeInput.value = mode;
-      if (personalLinkWrap) {
-        personalLinkWrap.style.display = mode === "static" ? "flex" : "none";
-      }
-      if (mode === "jitsi") {
-        var form = pill.closest("form");
-        if (form) form.submit();
+      document.querySelectorAll("[data-sched-panel]").forEach(function (p) {
+        p.style.display =
+          p.getAttribute("data-sched-panel") === target ? "block" : "none";
+      });
+      if (saveHoursBtn) {
+        saveHoursBtn.style.display = target === "hours" ? "" : "none";
       }
     });
   });
+
+  // Live toggle for Mon-Sun rows (Available time inputs <-> Unavailable)
+  document.querySelectorAll('[data-day-row] input[type="checkbox"]').forEach(function (cb) {
+    cb.addEventListener("change", function () {
+      var row = cb.closest("[data-day-row]");
+      if (row) row.classList.toggle("is-off", !cb.checked);
+    });
+  });
+
+  // All-day toggle in Date Overrides form
+  var ovAllDay = document.getElementById("ov_all_day");
+  var ovTimeRow = document.getElementById("ov_time_row");
+  if (ovAllDay && ovTimeRow) {
+    ovAllDay.addEventListener("change", function () {
+      ovTimeRow.style.display = ovAllDay.checked ? "none" : "grid";
+    });
+  }
+
+  // 7. Admin Appearance v2: Live Guest Preview, Secondary Color Harmony, Background Patterns & Wallpaper
+  var pvRoot = document.getElementById("appearance-preview-root");
+  if (pvRoot) {
+    var accentPicker = document.getElementById("accent-color-picker");
+    var accentHex = document.getElementById("accent-hex-input");
+    var secPicker = document.getElementById("secondary-color-picker");
+    var secHex = document.getElementById("secondary-hex-input");
+    var secAutoBtn = document.getElementById("secondary-auto-btn");
+    var secAutoInput = document.getElementById("secondary-auto-input");
+    var bgPatternSelect = document.getElementById("bg-pattern-select");
+    var bgOpacityRange = document.getElementById("bg-opacity-range");
+    var bgOpacityLabel = document.getElementById("bg-opacity-label");
+    var bgFileInput = document.getElementById("bg-file-input");
+    var bgDataUriInput = document.getElementById("bg-data-uri-input");
+    var bgFilenameInput = document.getElementById("bg-filename-input");
+    var clearBgInput = document.getElementById("clear-bg-input");
+    var bgRemoveBtn = document.getElementById("bg-remove-btn");
+    var bgFileStatus = document.getElementById("bg-file-status");
+    var bgUploadErr = document.getElementById("bg-upload-error");
+    var brandInput = document.getElementById("brand-name-input");
+    var monoCb = document.getElementById("monogram-fallback-cb");
+    var hidePowCb = document.getElementById("hide-powered-cb");
+    var logoFileInput = document.getElementById("logo-file-input");
+    var logoDataUriInput = document.getElementById("logo-data-uri-input");
+    var logoFilenameInput = document.getElementById("logo-filename-input");
+    var clearLogoInput = document.getElementById("clear-logo-input");
+    var logoThumbImg = document.getElementById("logo-thumb-img");
+    var logoThumbMono = document.getElementById("logo-thumb-mono");
+    var logoFileStatus = document.getElementById("logo-file-status");
+    var logoRemoveBtn = document.getElementById("logo-remove-btn");
+    var logoUploadErr = document.getElementById("logo-upload-error");
+    var monoPreviewCode = document.getElementById("monogram-preview-code");
+    var pvThemeBadge = document.getElementById("preview-theme-badge");
+    var unsavedBar = document.getElementById("appearance-unsaved-bar");
+    var discardBtn = document.getElementById("appearance-discard-btn");
+    var previewSaveBadge = document.getElementById("preview-save-badge");
+    var previewStatusDot = document.getElementById("preview-status-dot");
+    var previewQuickSaveBtn = document.getElementById("preview-quick-save-btn");
+    var formDirtyHint = document.getElementById("form-dirty-hint");
+    var appearanceForm = document.getElementById("appearance-form");
+    var resetForm = document.getElementById("reset-appearance-form");
+
+    var currentLogoUri =
+      pvRoot.getAttribute("data-has-logo") === "1"
+        ? pvRoot.getAttribute("data-logo-uri") || ""
+        : "";
+    var currentBgUri =
+      pvRoot.getAttribute("data-has-bg-image") === "1"
+        ? pvRoot.getAttribute("data-bg-image-uri") || ""
+        : "";
+    var hostFallback = pvRoot.getAttribute("data-host-name") || "Alex Carter";
+    var isSecondaryAuto =
+      !secAutoInput || secAutoInput.value !== "0";
+    var isSubmitting = false;
+
+    var initialState = {
+      theme: pvRoot.getAttribute("data-initial-theme") || "editorial",
+      tone: pvRoot.getAttribute("data-initial-tone") || "warm",
+      corners: pvRoot.getAttribute("data-initial-corners") || "rounded",
+      accentHex: (pvRoot.getAttribute("data-initial-accent") || "#903F00").toUpperCase(),
+      secondaryHex: (pvRoot.getAttribute("data-initial-secondary") || "#FFF1EB").toUpperCase(),
+      secondaryAuto: pvRoot.getAttribute("data-initial-secondary-auto") !== "0",
+      bgPattern: pvRoot.getAttribute("data-initial-bg-pattern") || "none",
+      bgOpacity: String(pvRoot.getAttribute("data-initial-bg-opacity") || "15"),
+      brandName: brandInput ? brandInput.value : "",
+      monogram: monoCb ? monoCb.checked : true,
+      hidePowered: hidePowCb ? hidePowCb.checked : false,
+      logoUri: currentLogoUri,
+      logoFilename: logoFilenameInput ? logoFilenameInput.value : "",
+      bgUri: currentBgUri,
+      bgFilename: bgFilenameInput ? bgFilenameInput.value : "",
+    };
+
+    function isAppearanceDirty() {
+      var theme = getCheckedVal("layout_theme", "editorial");
+      var tone = getCheckedVal("surface_tone", "warm");
+      var corners = getCheckedVal("corner_style", "rounded");
+      var accent = (accentHex ? accentHex.value.trim() : "#903F00").toUpperCase();
+      var sec = (secHex ? secHex.value.trim() : "#FFF1EB").toUpperCase();
+      var pat = bgPatternSelect ? bgPatternSelect.value : "none";
+      var op = bgOpacityRange ? String(bgOpacityRange.value) : "15";
+      var bName = brandInput ? brandInput.value : "";
+      var mono = monoCb ? monoCb.checked : true;
+      var hide = hidePowCb ? hidePowCb.checked : false;
+
+      if (theme !== initialState.theme) return true;
+      if (tone !== initialState.tone) return true;
+      if (corners !== initialState.corners) return true;
+      if (accent !== initialState.accentHex) return true;
+      if (isSecondaryAuto !== initialState.secondaryAuto) return true;
+      if (!isSecondaryAuto && sec !== initialState.secondaryHex) return true;
+      if (pat !== initialState.bgPattern) return true;
+      if (op !== initialState.bgOpacity) return true;
+      if (bName !== initialState.brandName) return true;
+      if (mono !== initialState.monogram) return true;
+      if (hide !== initialState.hidePowered) return true;
+      if (currentLogoUri !== initialState.logoUri) return true;
+      if (currentBgUri !== initialState.bgUri) return true;
+      return false;
+    }
+
+    function updateDirtyUi() {
+      var dirty = isAppearanceDirty();
+      if (unsavedBar) {
+        unsavedBar.classList.toggle("is-visible", dirty);
+        unsavedBar.setAttribute("aria-hidden", dirty ? "false" : "true");
+      }
+      document.body.classList.toggle("has-unsaved-dock", dirty);
+      if (previewSaveBadge) {
+        previewSaveBadge.textContent = dirty ? "Unsaved preview" : "Saved & Live";
+        previewSaveBadge.classList.toggle("badge-warning", dirty);
+        previewSaveBadge.classList.toggle("badge-success", !dirty);
+      }
+      if (previewStatusDot) {
+        previewStatusDot.className = dirty ? "dot-amber" : "dot-green";
+      }
+      if (previewQuickSaveBtn) {
+        previewQuickSaveBtn.style.display = dirty ? "" : "none";
+      }
+      if (formDirtyHint) {
+        formDirtyHint.textContent = dirty ? "Unsaved changes" : "All changes saved";
+        formDirtyHint.classList.toggle("is-dirty", dirty);
+      }
+    }
+
+    function setRadioVal(name, val) {
+      document.querySelectorAll('input[name="' + name + '"]').forEach(function (r) {
+        r.checked = r.value === val;
+      });
+    }
+
+    var TONES = {
+      warm: {
+        bg: "#FDFBF7",
+        card: "#FFFFFF",
+        surface: "#FFF1EB",
+        ink: "#231914",
+        muted: "#564338",
+        border: "#DDC1B3",
+      },
+      crisp: {
+        bg: "#FFFFFF",
+        card: "#FFFFFF",
+        surface: "#F1F5F9",
+        ink: "#0F172A",
+        muted: "#475569",
+        border: "#E2E8F0",
+      },
+      slate: {
+        bg: "#F8FAFC",
+        card: "#FFFFFF",
+        surface: "#F1F5F9",
+        ink: "#0F172A",
+        muted: "#475569",
+        border: "#CBD5E1",
+      },
+      carbon: {
+        bg: "#0F1115",
+        card: "#181B20",
+        surface: "#22262E",
+        ink: "#F4F4F5",
+        muted: "#A1A1AA",
+        border: "#2E333D",
+      },
+    };
+
+    var CORNERS = {
+      sharp: { radius: "4px", btn: "3px", slot: "3px" },
+      rounded: { radius: "10px", btn: "7px", slot: "8px" },
+      pill: { radius: "16px", btn: "9999px", slot: "9999px" },
+    };
+
+    var THEME_LABELS = {
+      editorial: "Editorial Split",
+      centered: "Minimal Centered",
+      sidebar: "Studio Sidebar",
+    };
+
+    function computeMonogram(name) {
+      var clean = (name || "").trim();
+      if (!clean || clean.toLowerCase() === "rustcal") return "RC";
+      var words = clean.split(/\s+/).filter(Boolean);
+      if (words.length >= 2) {
+        return ((words[0][0] || "") + (words[1][0] || "")).toUpperCase();
+      }
+      var alnum = clean.replace(/[^a-zA-Z0-9]/g, "");
+      if (alnum.length > 0) return alnum.slice(0, 2).toUpperCase();
+      return (hostFallback[0] || "R").toUpperCase();
+    }
+
+    function hexToRgb(hex) {
+      var h = (hex || "").replace("#", "").trim();
+      if (!/^[0-9a-fA-F]{6}$/.test(h)) return { r: 144, g: 63, b: 0 };
+      return {
+        r: parseInt(h.slice(0, 2), 16),
+        g: parseInt(h.slice(2, 4), 16),
+        b: parseInt(h.slice(4, 6), 16),
+      };
+    }
+
+    function toHex2(n) {
+      return Math.max(0, Math.min(255, Math.round(n)))
+        .toString(16)
+        .padStart(2, "0")
+        .toUpperCase();
+    }
+
+    function rgbToHex(c) {
+      return "#" + toHex2(c.r) + toHex2(c.g) + toHex2(c.b);
+    }
+
+    function mixRgb(a, b, wA) {
+      var wB = 1 - wA;
+      return {
+        r: Math.round(a.r * wA + b.r * wB),
+        g: Math.round(a.g * wA + b.g * wB),
+        b: Math.round(a.b * wA + b.b * wB),
+      };
+    }
+
+    function getCheckedVal(name, fallback) {
+      var el = document.querySelector('input[name="' + name + '"]:checked');
+      return el ? el.value : fallback;
+    }
+
+    function applyPreviewBackground(toneKey, tone, primaryRgb, secRgb) {
+      var pattern = bgPatternSelect ? bgPatternSelect.value : "none";
+      var opPct = bgOpacityRange ? parseInt(bgOpacityRange.value, 10) || 0 : 15;
+      if (bgOpacityLabel) bgOpacityLabel.textContent = opPct + "%";
+      var alpha = Math.max(0, Math.min(40, opPct)) / 100;
+      var pLuma = (299 * primaryRgb.r + 587 * primaryRgb.g + 114 * primaryRgb.b) / 1000;
+      var patRgb =
+        toneKey === "carbon" && pLuma < 70
+          ? { r: 196, g: 204, b: 230 }
+          : primaryRgb;
+      var bgRgb = hexToRgb(tone.bg);
+
+      var bgImage = "none";
+      var bgSize = "auto";
+      var bgPos = "0 0";
+      if (pattern === "dots") {
+        bgImage =
+          "radial-gradient(rgba(" +
+          patRgb.r +
+          "," +
+          patRgb.g +
+          "," +
+          patRgb.b +
+          "," +
+          alpha.toFixed(3) +
+          ") 1.15px, transparent 1.15px)";
+        bgSize = "14px 14px";
+      } else if (pattern === "grid") {
+        var line =
+          "rgba(" +
+          patRgb.r +
+          "," +
+          patRgb.g +
+          "," +
+          patRgb.b +
+          "," +
+          alpha.toFixed(3) +
+          ")";
+        bgImage =
+          "linear-gradient(to right, " +
+          line +
+          " 1px, transparent 1px), linear-gradient(to bottom, " +
+          line +
+          " 1px, transparent 1px)";
+        bgSize = "22px 22px";
+      } else if (pattern === "topo") {
+        var ring =
+          "rgba(" +
+          patRgb.r +
+          "," +
+          patRgb.g +
+          "," +
+          patRgb.b +
+          "," +
+          alpha.toFixed(3) +
+          ")";
+        bgImage =
+          "repeating-radial-gradient(circle at 18% 22%, transparent 0, transparent 22px, " +
+          ring +
+          " 23px, transparent 24px)";
+      } else if (pattern === "mesh") {
+        var m1 =
+          "rgba(" +
+          patRgb.r +
+          "," +
+          patRgb.g +
+          "," +
+          patRgb.b +
+          "," +
+          alpha.toFixed(3) +
+          ")";
+        var m2 =
+          "rgba(" +
+          secRgb.r +
+          "," +
+          secRgb.g +
+          "," +
+          secRgb.b +
+          "," +
+          Math.min(0.65, alpha * 1.8).toFixed(3) +
+          ")";
+        bgImage =
+          "radial-gradient(at 15% 15%, " +
+          m1 +
+          " 0px, transparent 58%), radial-gradient(at 85% 85%, " +
+          m2 +
+          " 0px, transparent 60%)";
+      } else if (pattern === "custom" && currentBgUri) {
+        var veil = (1 - alpha).toFixed(3);
+        var veilColor =
+          "rgba(" + bgRgb.r + "," + bgRgb.g + "," + bgRgb.b + "," + veil + ")";
+        bgImage =
+          "linear-gradient(" +
+          veilColor +
+          "," +
+          veilColor +
+          '), url("' +
+          currentBgUri +
+          '")';
+        bgSize = "cover";
+        bgPos = "center";
+      }
+
+      pvRoot.querySelectorAll(".pv-bg-target").forEach(function (el) {
+        el.style.backgroundColor = tone.bg;
+        el.style.backgroundImage = bgImage;
+        el.style.backgroundSize = bgSize;
+        el.style.backgroundPosition = bgPos;
+      });
+    }
+
+    function syncPreview() {
+      var theme = getCheckedVal("layout_theme", "editorial");
+      var toneKey = getCheckedVal("surface_tone", "warm");
+      var cornerKey = getCheckedVal("corner_style", "rounded");
+      var rawHex = accentHex ? accentHex.value.trim() : "#903F00";
+      var cleanHex = /^#[0-9a-fA-F]{6}$/.test(rawHex)
+        ? rawHex.toUpperCase()
+        : "#903F00";
+      var rgb = hexToRgb(cleanHex);
+      var luma = (299 * rgb.r + 587 * rgb.g + 114 * rgb.b) / 1000;
+      var onAccent = luma > 165 ? "#18181B" : "#FFFFFF";
+      var sideHex =
+        "#" + toHex2(rgb.r * 0.78) + toHex2(rgb.g * 0.78) + toHex2(rgb.b * 0.78);
+      var tone = TONES[toneKey] || TONES.warm;
+      var corner = CORNERS[cornerKey] || CORNERS.rounded;
+
+      var secRgb;
+      if (isSecondaryAuto) {
+        var baseSurface =
+          toneKey === "carbon"
+            ? { r: 24, g: 27, b: 32 }
+            : { r: 255, g: 255, b: 255 };
+        secRgb = mixRgb(baseSurface, rgb, toneKey === "carbon" ? 0.86 : 0.92);
+        var autoHex = rgbToHex(secRgb);
+        if (secPicker) secPicker.value = autoHex;
+        if (secHex) secHex.value = autoHex;
+      } else {
+        var rawSec = secHex ? secHex.value.trim() : "#FFF1EB";
+        var cleanSec = /^#[0-9a-fA-F]{6}$/.test(rawSec)
+          ? rawSec.toUpperCase()
+          : "#FFF1EB";
+        secRgb = hexToRgb(cleanSec);
+      }
+
+      var secHexStr = rgbToHex(secRgb);
+      var borderRgb =
+        toneKey === "carbon"
+          ? mixRgb({ r: 46, g: 51, b: 61 }, rgb, 0.78)
+          : mixRgb(mixRgb(secRgb, rgb, 0.82), { r: 100, g: 116, b: 139 }, 0.88);
+      var inputBg =
+        toneKey === "carbon"
+          ? "rgba(" + secRgb.r + "," + secRgb.g + "," + secRgb.b + ",0.5)"
+          : "rgba(" + secRgb.r + "," + secRgb.g + "," + secRgb.b + ",0.65)";
+
+      if (secAutoBtn) secAutoBtn.classList.toggle("active", isSecondaryAuto);
+      if (secAutoInput) secAutoInput.value = isSecondaryAuto ? "1" : "0";
+
+      pvRoot.style.setProperty("--pv-accent", cleanHex);
+      pvRoot.style.setProperty(
+        "--pv-accent-soft",
+        "rgba(" + rgb.r + "," + rgb.g + "," + rgb.b + ",0.13)"
+      );
+      pvRoot.style.setProperty("--pv-sidebar", sideHex);
+      pvRoot.style.setProperty("--pv-on-accent", onAccent);
+      pvRoot.style.setProperty("--pv-bg", tone.bg);
+      pvRoot.style.setProperty("--pv-card", tone.card);
+      pvRoot.style.setProperty("--pv-surface", secHexStr);
+      pvRoot.style.setProperty("--pv-input-bg", inputBg);
+      pvRoot.style.setProperty("--pv-ink", tone.ink);
+      pvRoot.style.setProperty("--pv-muted", tone.muted);
+      pvRoot.style.setProperty("--pv-border", rgbToHex(borderRgb));
+      pvRoot.style.setProperty("--pv-radius", corner.radius);
+      pvRoot.style.setProperty("--pv-btn-radius", corner.btn);
+      pvRoot.style.setProperty("--pv-slot-radius", corner.slot);
+
+      applyPreviewBackground(toneKey, tone, rgb, secRgb);
+
+      pvRoot.querySelectorAll("[data-pv-layout]").forEach(function (el) {
+        el.style.display =
+          el.getAttribute("data-pv-layout") === theme ? "flex" : "none";
+        if (
+          el.getAttribute("data-pv-layout") === "sidebar" &&
+          theme === "sidebar"
+        ) {
+          el.style.display = "grid";
+        }
+      });
+      if (pvThemeBadge) {
+        pvThemeBadge.textContent = THEME_LABELS[theme] || "Editorial Split";
+      }
+
+      var bName =
+        brandInput && brandInput.value.trim()
+          ? brandInput.value.trim()
+          : "RustCal";
+      var mono = computeMonogram(bName);
+      var showMono = !monoCb || monoCb.checked;
+      if (monoPreviewCode) monoPreviewCode.textContent = mono;
+      if (logoThumbMono && !currentLogoUri) logoThumbMono.textContent = mono;
+
+      pvRoot.querySelectorAll(".pv-brand-name").forEach(function (el) {
+        el.textContent = bName;
+      });
+      pvRoot.querySelectorAll(".pv-logo-slot").forEach(function (slot) {
+        slot.innerHTML = "";
+        if (currentLogoUri) {
+          var img = document.createElement("img");
+          img.src = currentLogoUri;
+          img.alt = bName;
+          slot.appendChild(img);
+        } else if (showMono) {
+          var tile = document.createElement("span");
+          tile.className = "pv-mono-tile";
+          tile.textContent = mono;
+          slot.appendChild(tile);
+        }
+      });
+
+      var hideFoot = hidePowCb && hidePowCb.checked;
+      pvRoot.querySelectorAll("[data-pv-footer]").forEach(function (el) {
+        el.style.display = hideFoot ? "none" : "";
+      });
+
+      document.querySelectorAll("[data-swatch]").forEach(function (btn) {
+        btn.classList.toggle(
+          "active",
+          (btn.getAttribute("data-swatch") || "").toUpperCase() === cleanHex
+        );
+      });
+      document
+        .querySelectorAll("[data-secondary-swatch]")
+        .forEach(function (btn) {
+          btn.classList.toggle(
+            "active",
+            !isSecondaryAuto &&
+              (btn.getAttribute("data-secondary-swatch") || "").toUpperCase() ===
+                secHexStr
+          );
+        });
+
+      updateDirtyUi();
+    }
+
+    document
+      .querySelectorAll(
+        'input[name="layout_theme"], input[name="surface_tone"], input[name="corner_style"]'
+      )
+      .forEach(function (el) {
+        el.addEventListener("change", syncPreview);
+      });
+
+    if (accentPicker && accentHex) {
+      accentPicker.addEventListener("input", function () {
+        accentHex.value = accentPicker.value.toUpperCase();
+        syncPreview();
+      });
+      accentHex.addEventListener("input", function () {
+        var v = accentHex.value.trim();
+        if (!v.startsWith("#") && /^[0-9a-fA-F]{6}$/.test(v)) {
+          v = "#" + v;
+          accentHex.value = v.toUpperCase();
+        }
+        if (/^#[0-9a-fA-F]{6}$/.test(v)) {
+          accentPicker.value = v;
+          syncPreview();
+        }
+      });
+    }
+
+    document.querySelectorAll("[data-swatch]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var hex = (btn.getAttribute("data-swatch") || "#903F00").toUpperCase();
+        if (accentPicker) accentPicker.value = hex;
+        if (accentHex) accentHex.value = hex;
+        syncPreview();
+      });
+    });
+
+    if (secAutoBtn) {
+      secAutoBtn.addEventListener("click", function () {
+        isSecondaryAuto = !isSecondaryAuto;
+        syncPreview();
+      });
+    }
+
+    if (secPicker && secHex) {
+      secPicker.addEventListener("input", function () {
+        isSecondaryAuto = false;
+        secHex.value = secPicker.value.toUpperCase();
+        syncPreview();
+      });
+      secHex.addEventListener("input", function () {
+        var v = secHex.value.trim();
+        if (!v.startsWith("#") && /^[0-9a-fA-F]{6}$/.test(v)) {
+          v = "#" + v;
+          secHex.value = v.toUpperCase();
+        }
+        if (/^#[0-9a-fA-F]{6}$/.test(v)) {
+          isSecondaryAuto = false;
+          secPicker.value = v;
+          syncPreview();
+        }
+      });
+    }
+
+    document.querySelectorAll("[data-secondary-swatch]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var hex = (
+          btn.getAttribute("data-secondary-swatch") || "#FFF1EB"
+        ).toUpperCase();
+        isSecondaryAuto = false;
+        if (secPicker) secPicker.value = hex;
+        if (secHex) secHex.value = hex;
+        syncPreview();
+      });
+    });
+
+    if (bgPatternSelect) bgPatternSelect.addEventListener("change", syncPreview);
+    if (bgOpacityRange) bgOpacityRange.addEventListener("input", syncPreview);
+
+    if (bgFileInput) {
+      bgFileInput.addEventListener("change", function () {
+        var file = bgFileInput.files && bgFileInput.files[0];
+        if (!file) return;
+        if (bgUploadErr) bgUploadErr.style.display = "none";
+        if (file.size > 262144) {
+          if (bgUploadErr) {
+            bgUploadErr.textContent =
+              "Background image exceeds 256 KB limit. Please choose a smaller SVG, PNG, or WebP.";
+            bgUploadErr.style.display = "block";
+          }
+          bgFileInput.value = "";
+          return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+          var uri = String(reader.result || "");
+          var kb = Math.max(0.1, file.size / 1024).toFixed(1);
+          var label = file.name + " · " + kb + " KB";
+          currentBgUri = uri;
+          if (bgDataUriInput) bgDataUriInput.value = uri;
+          if (bgFilenameInput) bgFilenameInput.value = label;
+          if (clearBgInput) clearBgInput.value = "0";
+          if (bgPatternSelect) bgPatternSelect.value = "custom";
+          if (bgFileStatus) {
+            bgFileStatus.textContent = label;
+            bgFileStatus.style.display = "block";
+          }
+          if (bgRemoveBtn) bgRemoveBtn.style.display = "";
+          syncPreview();
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    if (bgRemoveBtn) {
+      bgRemoveBtn.addEventListener("click", function () {
+        currentBgUri = "";
+        if (bgDataUriInput) bgDataUriInput.value = "";
+        if (bgFilenameInput) bgFilenameInput.value = "";
+        if (clearBgInput) clearBgInput.value = "1";
+        if (bgFileInput) bgFileInput.value = "";
+        if (bgPatternSelect && bgPatternSelect.value === "custom") {
+          bgPatternSelect.value = "none";
+        }
+        if (bgFileStatus) {
+          bgFileStatus.textContent = "";
+          bgFileStatus.style.display = "none";
+        }
+        bgRemoveBtn.style.display = "none";
+        syncPreview();
+      });
+    }
+
+    if (brandInput) brandInput.addEventListener("input", syncPreview);
+    if (monoCb) monoCb.addEventListener("change", syncPreview);
+    if (hidePowCb) hidePowCb.addEventListener("change", syncPreview);
+
+    if (logoFileInput) {
+      logoFileInput.addEventListener("change", function () {
+        var file = logoFileInput.files && logoFileInput.files[0];
+        if (!file) return;
+        if (logoUploadErr) logoUploadErr.style.display = "none";
+        if (file.size > 262144) {
+          if (logoUploadErr) {
+            logoUploadErr.textContent =
+              "Logo file exceeds 256 KB limit. Please choose a smaller SVG or PNG.";
+            logoUploadErr.style.display = "block";
+          }
+          logoFileInput.value = "";
+          return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+          var uri = String(reader.result || "");
+          var kb = Math.max(0.1, file.size / 1024).toFixed(1);
+          var label = file.name + " · " + kb + " KB";
+          currentLogoUri = uri;
+          if (logoDataUriInput) logoDataUriInput.value = uri;
+          if (logoFilenameInput) logoFilenameInput.value = label;
+          if (clearLogoInput) clearLogoInput.value = "0";
+          if (logoThumbImg) {
+            logoThumbImg.src = uri;
+            logoThumbImg.style.display = "block";
+          }
+          if (logoThumbMono) logoThumbMono.style.display = "none";
+          if (logoFileStatus) logoFileStatus.textContent = label;
+          if (logoRemoveBtn) logoRemoveBtn.style.display = "";
+          syncPreview();
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    if (logoRemoveBtn) {
+      logoRemoveBtn.addEventListener("click", function () {
+        currentLogoUri = "";
+        if (logoDataUriInput) logoDataUriInput.value = "";
+        if (logoFilenameInput) logoFilenameInput.value = "";
+        if (clearLogoInput) clearLogoInput.value = "1";
+        if (logoFileInput) logoFileInput.value = "";
+        if (logoThumbImg) {
+          logoThumbImg.src = "";
+          logoThumbImg.style.display = "none";
+        }
+        if (logoThumbMono) logoThumbMono.style.display = "inline-flex";
+        if (logoFileStatus) logoFileStatus.textContent = "No custom logo uploaded";
+        logoRemoveBtn.style.display = "none";
+        syncPreview();
+      });
+    }
+
+    if (discardBtn) {
+      discardBtn.addEventListener("click", function () {
+        setRadioVal("layout_theme", initialState.theme);
+        setRadioVal("surface_tone", initialState.tone);
+        setRadioVal("corner_style", initialState.corners);
+        if (accentPicker) accentPicker.value = initialState.accentHex;
+        if (accentHex) accentHex.value = initialState.accentHex;
+        isSecondaryAuto = initialState.secondaryAuto;
+        if (secPicker) secPicker.value = initialState.secondaryHex;
+        if (secHex) secHex.value = initialState.secondaryHex;
+        if (bgPatternSelect) bgPatternSelect.value = initialState.bgPattern;
+        if (bgOpacityRange) bgOpacityRange.value = initialState.bgOpacity;
+        if (brandInput) brandInput.value = initialState.brandName;
+        if (monoCb) monoCb.checked = initialState.monogram;
+        if (hidePowCb) hidePowCb.checked = initialState.hidePowered;
+
+        currentLogoUri = initialState.logoUri;
+        if (logoDataUriInput) logoDataUriInput.value = "";
+        if (logoFilenameInput) logoFilenameInput.value = initialState.logoFilename;
+        if (clearLogoInput) clearLogoInput.value = "0";
+        if (logoFileInput) logoFileInput.value = "";
+        if (logoThumbImg) {
+          logoThumbImg.src = currentLogoUri;
+          logoThumbImg.style.display = currentLogoUri ? "block" : "none";
+        }
+        if (logoThumbMono) {
+          logoThumbMono.style.display = currentLogoUri ? "none" : "inline-flex";
+        }
+        if (logoFileStatus) {
+          logoFileStatus.textContent = currentLogoUri
+            ? initialState.logoFilename || "Custom logo uploaded"
+            : "No custom logo uploaded";
+        }
+        if (logoRemoveBtn) logoRemoveBtn.style.display = currentLogoUri ? "" : "none";
+
+        currentBgUri = initialState.bgUri;
+        if (bgDataUriInput) bgDataUriInput.value = "";
+        if (bgFilenameInput) bgFilenameInput.value = initialState.bgFilename;
+        if (clearBgInput) clearBgInput.value = "0";
+        if (bgFileInput) bgFileInput.value = "";
+        if (bgFileStatus) {
+          bgFileStatus.textContent = currentBgUri
+            ? initialState.bgFilename || "Custom wallpaper uploaded"
+            : "";
+          bgFileStatus.style.display = currentBgUri ? "block" : "none";
+        }
+        if (bgRemoveBtn) bgRemoveBtn.style.display = currentBgUri ? "" : "none";
+
+        syncPreview();
+      });
+    }
+
+    if (appearanceForm) {
+      appearanceForm.addEventListener("submit", function () {
+        isSubmitting = true;
+      });
+    }
+    if (resetForm) {
+      resetForm.addEventListener("submit", function () {
+        isSubmitting = true;
+      });
+    }
+
+    window.addEventListener("beforeunload", function (e) {
+      if (!isSubmitting && isAppearanceDirty()) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    });
+
+    syncPreview();
+  }
 })();

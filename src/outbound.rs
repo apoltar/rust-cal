@@ -58,12 +58,24 @@ impl OutboundClient {
         if settings.telegram_enabled && !settings.telegram_bot_token.is_empty() {
             hosts.push("api.telegram.org".to_string());
         }
-        if !settings.google_client_id.is_empty() || settings.calendar_mode == "advanced" {
+        if !settings.google_client_id.is_empty()
+            || settings.calendar_mode == "advanced"
+            || !settings.google_refresh_token.is_empty()
+        {
             hosts.push("oauth2.googleapis.com".to_string());
             hosts.push("www.googleapis.com".to_string());
         }
+        let mut ics_candidates: Vec<&str> = Vec::new();
         if !settings.ics_busy_url.is_empty() {
-            if let Ok(parsed) = Url::parse(&settings.ics_busy_url) {
+            ics_candidates.push(settings.ics_busy_url.as_str());
+        }
+        for u in &settings.allowed_ics_urls {
+            if !u.is_empty() {
+                ics_candidates.push(u.as_str());
+            }
+        }
+        for raw_url in ics_candidates {
+            if let Ok(parsed) = Url::parse(raw_url) {
                 if let Some(host) = parsed.host_str() {
                     if !is_private_or_loopback(host) {
                         let h = host.to_lowercase();
@@ -75,7 +87,7 @@ impl OutboundClient {
             }
         }
         if hosts.is_empty() {
-            hosts.push("none (offline SQLite only)".to_string());
+            hosts.push("none (offline local mode)".to_string());
         }
         hosts
     }
@@ -116,6 +128,18 @@ impl OutboundClient {
                 if let Some(ics_host) = ics_url.host_str() {
                     if ics_host.eq_ignore_ascii_case(&host) {
                         allowed = true;
+                    }
+                }
+            }
+        }
+        if !allowed {
+            for candidate in &settings.allowed_ics_urls {
+                if let Ok(ics_url) = Url::parse(candidate) {
+                    if let Some(ics_host) = ics_url.host_str() {
+                        if ics_host.eq_ignore_ascii_case(&host) {
+                            allowed = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -276,6 +300,10 @@ impl OutboundClient {
             .map_err(|e| OutboundError::Http(e.to_string()))?;
         Ok((status, body, host))
     }
+}
+
+pub fn is_private_or_loopback_host(host: &str) -> bool {
+    is_private_or_loopback(&host.to_lowercase())
 }
 
 fn is_private_or_loopback(host: &str) -> bool {

@@ -20,17 +20,17 @@
     <section class="card">
       <h1 class="card-title">Initialize Your Personal RustCal</h1>
       <p class="card-subtitle" style="margin-bottom: 20px;">
-        Single-binary SQLite scheduler. Once initialized, this setup route locks permanently.
+        Set up your personal booking page. Once completed, this setup screen locks automatically.
       </p>
 
       <form method="post" action="/setup">
         <div class="field">
           <label for="host_name">Your Name</label>
-          <input id="host_name" name="host_name" type="text" required value="{{ host_name }}" placeholder="Alexey">
+          <input id="host_name" name="host_name" type="text" required value="{{ host_name }}" placeholder="Alex Carter">
         </div>
         <div class="field">
-          <label for="host_email">Your Email (receives .ics invites)</label>
-          <input id="host_email" name="host_email" type="email" required value="{{ host_email }}" placeholder="alexey@example.com">
+          <label for="host_email">Your Email (receives calendar invites)</label>
+          <input id="host_email" name="host_email" type="email" required value="{{ host_email }}" placeholder="alex@example.com">
         </div>
         <div class="field">
           <label for="host_timezone">Host Timezone (IANA)</label>
@@ -54,8 +54,11 @@
   </main>
 
   <footer class="footer">
-    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
-    <span>Rust + SQLite WAL</span>
+    <span>Powered by RustCal</span>
+    <a class="footer-link" href="https://github.com/apoltar/rust-cal" target="_blank" rel="noopener noreferrer">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+      <span>GitHub</span>
+    </a>
   </footer>
 </body>
 </html>

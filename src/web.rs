@@ -7,20 +7,27 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::db::{AvailabilityRule, BookingError, NewBookingRequest, Settings};
+use crate::db::{
+    compute_monogram, sanitize_hex_color, sanitize_hex_color_or, validate_logo_data_uri,
+    AppearanceV2Update, AvailabilityRule, BookingError, NewBookingRequest, Settings,
+    MAX_CALENDAR_SOURCES,
+};
 use crate::ics::{generate_booking_ics, google_calendar_template_url};
 use crate::mcp::{handle_jsonrpc, parse_scopes};
 use crate::outbound::OutboundClient;
 use crate::providers::{
     dispatch_notifications, ensure_external_busy_fresh, exchange_google_code,
-    google_oauth_authorize_url, provision_meeting, refresh_google_busy_cache,
-    refresh_ics_busy_cache, sync_existing_bookings_to_google,
+    google_oauth_authorize_url, provision_meeting, refresh_all_calendar_sources,
+    refresh_google_busy_cache, refresh_ics_busy_cache, sync_existing_bookings_to_google,
+    verify_and_test_telegram,
 };
-use crate::slots::{build_month_grid, common_timezones, parse_tz, prev_next_month};
+use crate::slots::{
+    build_month_grid, common_timezones, compute_slots_for_date, parse_tz, prev_next_month,
+};
 use crate::AppState;
 
 const APP_CSS: &str = include_str!("../static/app.css");
@@ -56,16 +63,31 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/meeting-types/:id/delete", post(admin_delete_meeting_type))
         .route("/admin/bookings/:id/cancel", post(admin_cancel_booking))
         .route("/admin/calendars", get(admin_calendars_page))
+        .route("/admin/calendars/refresh-all", post(admin_refresh_all_calendars))
+        .route("/admin/calendars/sources/ics", post(admin_add_ics_source))
+        .route("/admin/calendars/sources/:id/toggle", post(admin_toggle_calendar_source))
+        .route(
+            "/admin/calendars/sources/:id/write-target",
+            post(admin_set_write_target_calendar),
+        )
+        .route("/admin/calendars/sources/:id/delete", post(admin_delete_calendar_source))
         .route("/admin/calendars/quick-connect", post(admin_quick_connect_ics))
+        .route("/admin/calendars/ics-refresh", post(admin_refresh_ics_busy))
+        .route("/admin/calendars/activate-google", post(admin_activate_google_mode))
         .route("/admin/calendars/video", post(admin_save_video))
         .route("/admin/calendars/notifications", post(admin_save_notifications))
+        .route("/admin/calendars/telegram-test", post(admin_test_telegram))
         .route("/admin/calendars/simple", post(admin_save_simple))
         .route("/admin/calendars/advanced", post(admin_save_advanced))
         .route("/admin/calendars/google-refresh", post(admin_refresh_google_busy))
         .route("/admin/calendars/sync-existing", post(admin_sync_existing))
         .route("/admin/availability", post(admin_save_availability))
+        .route("/admin/availability/overrides", post(admin_add_date_override))
+        .route("/admin/availability/overrides/:id/delete", post(admin_delete_date_override))
         .route("/admin/google/connect", get(admin_google_connect))
         .route("/admin/google/callback", get(admin_google_callback))
+        .route("/admin/appearance", get(admin_appearance_page).post(admin_save_appearance))
+        .route("/admin/appearance/reset", post(admin_reset_appearance))
         .route("/admin/mcp", get(admin_mcp_page))
         .route("/admin/mcp/tokens", post(admin_create_mcp_token))
         .route("/admin/mcp/tokens/:id/revoke", post(admin_revoke_mcp_token))
@@ -352,6 +374,14 @@ struct CalCellVm {
     is_selected: bool,
 }
 
+struct WeekCellVm {
+    weekday_label: &'static str,
+    day_num: String,
+    url: String,
+    is_available: bool,
+    is_selected: bool,
+}
+
 struct SlotVm {
     start_rfc3339: String,
     guest_label: String,
@@ -360,10 +390,180 @@ struct SlotVm {
     is_selected: bool,
 }
 
+/// Builds a strictly validated CSS `:root` override block + background pattern rules for public guest pages.
+/// Every value is derived from validated hex digits, validated base64 image URIs, or fixed enums — never raw user CSS.
+pub fn build_guest_theme_css(settings: &Settings) -> String {
+    fn parse_rgb(hex: &str, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
+        if hex.len() == 7 && hex.starts_with('#') {
+            let r = u8::from_str_radix(&hex[1..3], 16).unwrap_or(fallback.0);
+            let g = u8::from_str_radix(&hex[3..5], 16).unwrap_or(fallback.1);
+            let b = u8::from_str_radix(&hex[5..7], 16).unwrap_or(fallback.2);
+            (r, g, b)
+        } else {
+            fallback
+        }
+    }
+
+    fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), pct_a: u16) -> (u8, u8, u8) {
+        let pct_b = 100u16.saturating_sub(pct_a);
+        (
+            ((u16::from(a.0) * pct_a + u16::from(b.0) * pct_b) / 100) as u8,
+            ((u16::from(a.1) * pct_a + u16::from(b.1) * pct_b) / 100) as u8,
+            ((u16::from(a.2) * pct_a + u16::from(b.2) * pct_b) / 100) as u8,
+        )
+    }
+
+    fn rgb_hex(c: (u8, u8, u8)) -> String {
+        format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2)
+    }
+
+    let hex = sanitize_hex_color(&settings.accent_color);
+    let (r, g, b) = parse_rgb(&hex, (0x90, 0x3F, 0x00));
+
+    let hr = (u16::from(r) * 85 / 100) as u8;
+    let hg = (u16::from(g) * 85 / 100) as u8;
+    let hb = (u16::from(b) * 85 / 100) as u8;
+
+    let sr = (u16::from(r) * 78 / 100) as u8;
+    let sg = (u16::from(g) * 78 / 100) as u8;
+    let sb = (u16::from(b) * 78 / 100) as u8;
+
+    let luma = (299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000;
+    let on_primary = if luma > 165 { "#18181B" } else { "#FFFFFF" };
+    let sidebar_ink =
+        if (299 * u32::from(sr) + 587 * u32::from(sg) + 114 * u32::from(sb)) / 1000 > 165 {
+            "#18181B"
+        } else {
+            "#FFFFFF"
+        };
+
+    let is_carbon = settings.surface_tone == "carbon";
+    let (bg, bg_rgb, on_bg, surface, surface_lowest, muted) = match settings.surface_tone.as_str() {
+        "crisp" => ("#FFFFFF", (255, 255, 255), "#0F172A", "#F8FAFC", "#FFFFFF", "#475569"),
+        "slate" => ("#F8FAFC", (248, 250, 252), "#0F172A", "#F1F5F9", "#FFFFFF", "#475569"),
+        "carbon" => ("#0F1115", (15, 17, 21), "#F4F4F5", "#181B20", "#181B20", "#A1A1AA"),
+        _ => ("#FDFBF7", (253, 251, 247), "#231914", "#FFF8F6", "#FFFFFF", "#564338"),
+    };
+
+    // Derive harmonized secondary tint, mid surface, input fill, and borders
+    let sec_rgb = if settings.secondary_auto {
+        if is_carbon {
+            mix_rgb((24, 27, 32), (r, g, b), 86)
+        } else {
+            mix_rgb((255, 255, 255), (r, g, b), 92)
+        }
+    } else {
+        let sec_hex = sanitize_hex_color_or(&settings.secondary_color, "#FFF1EB");
+        parse_rgb(&sec_hex, (0xFF, 0xF1, 0xEB))
+    };
+
+    let surface_low = rgb_hex(sec_rgb);
+    let surface_mid = rgb_hex(mix_rgb(sec_rgb, (r, g, b), 86));
+    let border_rgb = if is_carbon {
+        mix_rgb((46, 51, 61), (r, g, b), 78)
+    } else {
+        mix_rgb(mix_rgb(sec_rgb, (r, g, b), 82), (100, 116, 139), 88)
+    };
+    let border = rgb_hex(border_rgb);
+    let input_bg = if is_carbon {
+        format!("rgba({},{},{},0.45)", sec_rgb.0, sec_rgb.1, sec_rgb.2)
+    } else {
+        format!("rgba({},{},{},0.55)", sec_rgb.0, sec_rgb.1, sec_rgb.2)
+    };
+
+    let (r_sm, r_base, r_md, r_btn, r_slot) = match settings.corner_style.as_str() {
+        "sharp" => ("2px", "4px", "4px", "4px", "4px"),
+        "pill" => ("8px", "14px", "20px", "9999px", "9999px"),
+        _ => ("4px", "8px", "12px", "8px", "10px"),
+    };
+
+    let mut css = format!(
+        ":root {{\
+         --primary:{hex};\
+         --primary-hover:#{hr:02X}{hg:02X}{hb:02X};\
+         --primary-soft:rgba({r},{g},{b},0.12);\
+         --primary-sidebar:#{sr:02X}{sg:02X}{sb:02X};\
+         --sidebar-ink:{sidebar_ink};\
+         --on-primary:{on_primary};\
+         --bg:{bg};\
+         --on-bg:{on_bg};\
+         --surface:{surface};\
+         --surface-lowest:{surface_lowest};\
+         --surface-low:{surface_low};\
+         --surface-mid:{surface_mid};\
+         --input-bg:{input_bg};\
+         --on-surface-variant:{muted};\
+         --outline-variant:{border};\
+         --radius-sm:{r_sm};\
+         --radius:{r_base};\
+         --radius-md:{r_md};\
+         --btn-radius:{r_btn};\
+         --slot-radius:{r_slot};\
+         }}"
+    );
+
+    // Background pattern or custom wallpaper (applied to guest page & Studio Sidebar canvas)
+    let opacity_pct = settings.bg_opacity.clamp(0, 40) as f32;
+    let alpha = opacity_pct / 100.0;
+    let (pr, pg, pb) = if is_carbon && luma < 70 {
+        (196u8, 204u8, 230u8)
+    } else {
+        (r, g, b)
+    };
+
+    let bg_rule = match settings.bg_pattern.as_str() {
+        "dots" => format!(
+            ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:radial-gradient(rgba({pr},{pg},{pb},{alpha:.3}) 1.15px,transparent 1.15px);background-size:16px 16px;}}"
+        ),
+        "grid" => format!(
+            ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:linear-gradient(to right,rgba({pr},{pg},{pb},{alpha:.3}) 1px,transparent 1px),linear-gradient(to bottom,rgba({pr},{pg},{pb},{alpha:.3}) 1px,transparent 1px);background-size:24px 24px;}}"
+        ),
+        "topo" => format!(
+            ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:repeating-radial-gradient(circle at 18% 22%,transparent 0,transparent 26px,rgba({pr},{pg},{pb},{alpha:.3}) 27px,transparent 28px);}}"
+        ),
+        "mesh" => {
+            let mesh_b = (alpha * 1.8).min(0.65);
+            format!(
+                ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:radial-gradient(at 15% 15%,rgba({pr},{pg},{pb},{alpha:.3}) 0px,transparent 55%),radial-gradient(at 85% 85%,rgba({},{},{},{mesh_b:.3}) 0px,transparent 58%);}}",
+                sec_rgb.0, sec_rgb.1, sec_rgb.2
+            )
+        }
+        "custom" => {
+            if let Ok(valid_uri) = validate_logo_data_uri(&settings.bg_image_data_uri) {
+                if !valid_uri.is_empty() {
+                    let veil = 1.0 - alpha;
+                    format!(
+                        ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:linear-gradient(rgba({},{},{},{veil:.3}),rgba({},{},{},{veil:.3})),url(\"{valid_uri}\");background-size:cover;background-position:center;background-attachment:fixed;}}",
+                        bg_rgb.0, bg_rgb.1, bg_rgb.2, bg_rgb.0, bg_rgb.1, bg_rgb.2
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    };
+    css.push_str(&bg_rule);
+    css
+}
+
 #[derive(Template)]
 #[template(path = "guest_booking.html")]
 struct GuestBookingTemplate {
     asset_v: &'static str,
+    theme_css: String,
+    is_theme_centered: bool,
+    is_theme_sidebar: bool,
+    surface_tone: String,
+    brand_display_name: String,
+    public_domain: String,
+    has_custom_logo: bool,
+    logo_data_uri: String,
+    show_monogram: bool,
+    brand_monogram: String,
+    hide_powered_by: bool,
     meeting_slug: String,
     meeting_title: String,
     duration_minutes: i64,
@@ -377,7 +577,10 @@ struct GuestBookingTemplate {
     month_label: String,
     prev_month_url: String,
     next_month_url: String,
+    prev_week_url: String,
+    next_week_url: String,
     calendar_cells: Vec<CalCellVm>,
+    week_cells: Vec<WeekCellVm>,
     selected_date_label: String,
     slots: Vec<SlotVm>,
     slots_count: usize,
@@ -606,8 +809,83 @@ async fn guest_booking_page(
         .map(|b| b.guest_email.clone())
         .unwrap_or_default();
 
+    // Build 7-day Monday..Sunday week strip around selected_date for Minimal Centered theme
+    let wd_offset = i64::from(selected_date.weekday().num_days_from_monday());
+    let week_monday = selected_date - Duration::days(wd_offset);
+    let week_labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let week_cells: Vec<WeekCellVm> = (0..7)
+        .map(|i| {
+            let d = week_monday + Duration::days(i);
+            let is_available = if d.year() == view_year && d.month() == view_month {
+                slot_map.get(&d).map(|v| !v.is_empty()).unwrap_or(false)
+            } else {
+                !compute_slots_for_date(
+                    d,
+                    host_tz,
+                    guest_tz,
+                    &rules,
+                    &bookings,
+                    &busy_blocks,
+                    meeting.duration_minutes,
+                    settings.buffer_minutes,
+                    settings.daily_cap,
+                    evening_override,
+                    now,
+                    ignore_id,
+                )
+                .is_empty()
+            };
+            let iso = d.format("%Y-%m-%d").to_string();
+            WeekCellVm {
+                weekday_label: week_labels[i as usize],
+                day_num: d.day().to_string(),
+                url: build_query_url(Some(&iso), Some((d.year(), d.month()))),
+                is_available,
+                is_selected: d == selected_date,
+            }
+        })
+        .collect();
+
+    let prev_week_iso = (selected_date - Duration::days(7))
+        .format("%Y-%m-%d")
+        .to_string();
+    let next_week_iso = (selected_date + Duration::days(7))
+        .format("%Y-%m-%d")
+        .to_string();
+    let prev_week_url = build_query_url(Some(&prev_week_iso), None);
+    let next_week_url = build_query_url(Some(&next_week_iso), None);
+
+    let theme_css = build_guest_theme_css(&settings);
+    let is_theme_centered = settings.layout_theme == "centered";
+    let is_theme_sidebar = settings.layout_theme == "sidebar";
+    let brand_display_name = if settings.brand_name.trim().is_empty() {
+        "RustCal".to_string()
+    } else {
+        settings.brand_name.clone()
+    };
+    let brand_monogram = compute_monogram(&settings.brand_name, &settings.host_name);
+    let has_custom_logo = !settings.logo_data_uri.trim().is_empty();
+    let show_monogram = !has_custom_logo && settings.monogram_fallback;
+    let public_domain = settings
+        .public_base_url
+        .trim_end_matches('/')
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .to_string();
+
     render_html(GuestBookingTemplate {
         asset_v: asset_version(),
+        theme_css,
+        is_theme_centered,
+        is_theme_sidebar,
+        surface_tone: settings.surface_tone,
+        brand_display_name,
+        public_domain,
+        has_custom_logo,
+        logo_data_uri: settings.logo_data_uri,
+        show_monogram,
+        brand_monogram,
+        hide_powered_by: settings.hide_powered_by,
         meeting_slug: meeting.slug.clone(),
         meeting_title: meeting.title,
         duration_minutes: meeting.duration_minutes,
@@ -621,7 +899,10 @@ async fn guest_booking_page(
         month_label: month_first.format("%B %Y").to_string(),
         prev_month_url: build_query_url(None, Some((py, pm))),
         next_month_url: build_query_url(None, Some((ny, nm))),
+        prev_week_url,
+        next_week_url,
         calendar_cells,
+        week_cells,
         selected_date_label: selected_date.format("%A, %b %d").to_string(),
         slots_count: slots.len(),
         slots,
@@ -816,6 +1097,14 @@ async fn guest_book_submit(
 #[template(path = "booking_confirmed.html")]
 struct BookingConfirmedTemplate {
     asset_v: &'static str,
+    theme_css: String,
+    surface_tone: String,
+    brand_display_name: String,
+    has_custom_logo: bool,
+    logo_data_uri: String,
+    show_monogram: bool,
+    brand_monogram: String,
+    hide_powered_by: bool,
     meeting_slug: String,
     meeting_title: String,
     duration_minutes: i64,
@@ -879,9 +1168,26 @@ async fn booking_confirmed_page(
         booking.guest_timezone
     );
     let google_cal_url = google_calendar_template_url(&booking, &meeting, &settings);
+    let theme_css = build_guest_theme_css(&settings);
+    let brand_display_name = if settings.brand_name.trim().is_empty() {
+        "RustCal".to_string()
+    } else {
+        settings.brand_name.clone()
+    };
+    let brand_monogram = compute_monogram(&settings.brand_name, &settings.host_name);
+    let has_custom_logo = !settings.logo_data_uri.trim().is_empty();
+    let show_monogram = !has_custom_logo && settings.monogram_fallback;
 
     render_html(BookingConfirmedTemplate {
         asset_v: asset_version(),
+        theme_css,
+        surface_tone: settings.surface_tone,
+        brand_display_name,
+        has_custom_logo,
+        logo_data_uri: settings.logo_data_uri,
+        show_monogram,
+        brand_monogram,
+        hide_powered_by: settings.hide_powered_by,
         meeting_slug: meeting.slug,
         meeting_title: meeting.title,
         duration_minutes: meeting.duration_minutes,
@@ -988,24 +1294,29 @@ struct AdminFlashQuery {
     edit_mt: Option<i64>,
     new_mt: Option<String>,
     tab: Option<String>,
+    stage: Option<String>,
 }
 
 struct BurnLinkVm {
-    short_url: String,
     full_url: String,
     guest_name: String,
     evening_override: bool,
-    is_burned: bool,
+    is_booked: bool,
+    booked_label: String,
 }
 
-struct BookingRowVm {
+struct AgendaBookingVm {
     id: i64,
     meeting_slug: String,
+    meeting_title: String,
+    duration_minutes: i64,
     manage_token: String,
     guest_name: String,
     guest_email: String,
+    topic: String,
     time_label: String,
-    adapter_label: String,
+    video_url: String,
+    is_personal_invite: bool,
 }
 
 struct MeetingTypeOptionVm {
@@ -1036,10 +1347,15 @@ struct AdminBookingsTemplate {
     public_booking_url: String,
     show_new_mt: bool,
     editing_id: i64,
+    total_upcoming: usize,
+    today_header: String,
+    today_count_label: String,
+    upcoming_count_label: String,
+    today_bookings: Vec<AgendaBookingVm>,
+    upcoming_bookings: Vec<AgendaBookingVm>,
     meeting_types: Vec<MeetingTypeOptionVm>,
     all_meeting_types: Vec<MeetingTypeRowVm>,
     burn_links: Vec<BurnLinkVm>,
-    bookings: Vec<BookingRowVm>,
 }
 
 async fn admin_bookings_page(
@@ -1060,49 +1376,116 @@ async fn admin_bookings_page(
             db.get_settings().expect("settings"),
             db.list_meeting_types().unwrap_or_default(),
             db.list_all_meeting_types().unwrap_or_default(),
-            db.list_burn_links(20).unwrap_or_default(),
+            db.list_burn_links(8).unwrap_or_default(),
             db.list_bookings(false, 50).unwrap_or_default(),
         )
     };
 
     let host_tz = parse_tz(&settings.host_timezone);
+    let now = Utc::now();
+    let today_local = now.with_timezone(&host_tz).date_naive();
     let base = settings.public_base_url.trim_end_matches('/');
     let host_domain = base
         .trim_start_matches("https://")
         .trim_start_matches("http://");
 
-    let burn_links = links
-        .into_iter()
-        .map(|l| BurnLinkVm {
-            short_url: format!("{host_domain}/{}?t={}", l.meeting_slug, l.token),
-            full_url: format!("{base}/{}?t={}", l.meeting_slug, l.token),
-            guest_name: l.guest_name,
-            evening_override: l.evening_override,
-            is_burned: l.status == "burned",
+    let mt_lookup: std::collections::HashMap<String, (String, i64)> = all_mts
+        .iter()
+        .map(|m| (m.slug.clone(), (m.title.clone(), m.duration_minutes)))
+        .collect();
+
+    let booking_dates_by_id: std::collections::HashMap<i64, String> = bookings
+        .iter()
+        .map(|b| {
+            (
+                b.id,
+                b.start_utc
+                    .with_timezone(&host_tz)
+                    .format("Booked %b %-d")
+                    .to_string(),
+            )
         })
         .collect();
 
-    let booking_rows = bookings
+    let burn_links = links
         .into_iter()
-        .map(|b| {
-            let s = b.start_utc.with_timezone(&host_tz);
-            let e = b.end_utc.with_timezone(&host_tz);
-            let adapter_label = match b.sync_adapter.as_str() {
-                "google_oauth" => "Google Meet (OAuth)".to_string(),
-                "static_room" => "ICS + Static Room".to_string(),
-                _ => "ICS + Jitsi".to_string(),
-            };
-            BookingRowVm {
-                id: b.id,
-                meeting_slug: b.meeting_slug,
-                manage_token: b.manage_token,
-                guest_name: b.guest_name,
-                guest_email: b.guest_email,
-                time_label: format!("{} · {}–{}", s.format("%a, %b %d"), s.format("%H:%M"), e.format("%H:%M")),
-                adapter_label,
+        .map(|l| {
+            let is_booked = l.status == "burned";
+            let booked_label = l
+                .booking_id
+                .and_then(|bid| booking_dates_by_id.get(&bid).cloned())
+                .unwrap_or_else(|| "Booked".to_string());
+            BurnLinkVm {
+                full_url: format!("{base}/{}?t={}", l.meeting_slug, l.token),
+                guest_name: l.guest_name,
+                evening_override: l.evening_override,
+                is_booked,
+                booked_label,
             }
         })
         .collect();
+
+    let mut today_bookings = Vec::new();
+    let mut upcoming_bookings = Vec::new();
+
+    for b in bookings {
+        if b.end_utc < now {
+            continue;
+        }
+        let s = b.start_utc.with_timezone(&host_tz);
+        let e = b.end_utc.with_timezone(&host_tz);
+        let (meeting_title, duration_minutes) = mt_lookup
+            .get(&b.meeting_slug)
+            .cloned()
+            .unwrap_or_else(|| {
+                (
+                    format!("/{}", b.meeting_slug),
+                    (b.end_utc - b.start_utc).num_minutes().max(15),
+                )
+            });
+        let is_today = s.date_naive() == today_local;
+        let time_label = if is_today {
+            format!("{} – {}", s.format("%H:%M"), e.format("%H:%M"))
+        } else {
+            format!(
+                "{} · {} – {}",
+                s.format("%a, %b %-d"),
+                s.format("%H:%M"),
+                e.format("%H:%M")
+            )
+        };
+        let vm = AgendaBookingVm {
+            id: b.id,
+            meeting_slug: b.meeting_slug,
+            meeting_title,
+            duration_minutes,
+            manage_token: b.manage_token,
+            guest_name: b.guest_name,
+            guest_email: b.guest_email,
+            topic: b.topic,
+            time_label,
+            video_url: b.video_url,
+            is_personal_invite: b.burn_link_token.is_some(),
+        };
+        if is_today {
+            today_bookings.push(vm);
+        } else {
+            upcoming_bookings.push(vm);
+        }
+    }
+
+    let total_upcoming = today_bookings.len() + upcoming_bookings.len();
+    let today_count_label = if today_bookings.len() == 1 {
+        "1 call".to_string()
+    } else {
+        format!("{} calls", today_bookings.len())
+    };
+    let upcoming_count_label = if upcoming_bookings.len() == 1 {
+        "1 call".to_string()
+    } else {
+        format!("{} calls", upcoming_bookings.len())
+    };
+    let today_header = format!("Today · {}", today_local.format("%a, %b %-d"));
 
     let meeting_types: Vec<MeetingTypeOptionVm> = mts
         .into_iter()
@@ -1141,10 +1524,15 @@ async fn admin_bookings_page(
         public_booking_url: format!("{base}/{default_slug}"),
         show_new_mt: q.new_mt.is_some(),
         editing_id: q.edit_mt.unwrap_or(0),
+        total_upcoming,
+        today_header,
+        today_count_label,
+        upcoming_count_label,
+        today_bookings,
+        upcoming_bookings,
         meeting_types,
         all_meeting_types,
         burn_links,
-        bookings: booking_rows,
     })
 }
 
@@ -1302,7 +1690,7 @@ async fn admin_create_burn_link(
     match res {
         Ok(url) => Redirect::to(&format!(
             "/admin?flash={}&copy={}",
-            urlencoding::encode("1-time burn link created and ready to share."),
+            urlencoding::encode("Personal invite link created and ready to share."),
             urlencoding::encode(&url)
         ))
         .into_response(),
@@ -1354,6 +1742,69 @@ struct DayRuleVm {
     end_time: String,
 }
 
+struct FocusBlockVm {
+    id: i64,
+    title: String,
+    window_label: String,
+}
+
+struct SelectOptionVm {
+    value: i64,
+    label: String,
+    selected: bool,
+}
+
+fn build_buffer_options(current: i64) -> Vec<SelectOptionVm> {
+    let mut vals = vec![0, 5, 10, 15, 20, 30, 45, 60];
+    if !vals.contains(&current) {
+        vals.push(current);
+        vals.sort_unstable();
+    }
+    vals.into_iter()
+        .map(|v| SelectOptionVm {
+            value: v,
+            label: if v == 0 {
+                "No buffer (0 min)".to_string()
+            } else {
+                format!("{v} min")
+            },
+            selected: v == current,
+        })
+        .collect()
+}
+
+fn build_cap_options(current: i64) -> Vec<SelectOptionVm> {
+    let mut vals = vec![1, 2, 3, 4, 5, 6, 8, 10, 15, 50];
+    if !vals.contains(&current) {
+        vals.push(current);
+        vals.sort_unstable();
+    }
+    vals.into_iter()
+        .map(|v| SelectOptionVm {
+            value: v,
+            label: if v >= 50 {
+                "Unlimited (50/day)".to_string()
+            } else if v == 1 {
+                "1 meeting".to_string()
+            } else {
+                format!("{v} meetings")
+            },
+            selected: v == current,
+        })
+        .collect()
+}
+
+struct CalendarSourceVm {
+    id: i64,
+    badge_code: String,
+    label: String,
+    is_google: bool,
+    is_write_target: bool,
+    check_conflicts: bool,
+    meta_line: String,
+    last_error: String,
+}
+
 #[derive(Template)]
 #[template(path = "admin_calendars.html")]
 struct AdminCalendarsTemplate {
@@ -1362,15 +1813,42 @@ struct AdminCalendarsTemplate {
     host_email: String,
     effective_email: String,
     host_timezone: String,
+    timezones: Vec<TzOptionVm>,
     public_domain: String,
     flash: String,
     flash_error: String,
-    active_tab: String, // "quick" | "google"
-    ics_busy_url: String,
-    ics_connected: bool,
-    ics_cached_count: i64,
-    simple_video_mode: String,
+    open_stage: String,
+    open_oauth_details: bool,
+    schedule_tab: String,
+    // Stage 1: Multi-Calendar Busy Sync (up to 5)
+    sources: Vec<CalendarSourceVm>,
+    sources_count: usize,
+    active_sources_count: usize,
+    remaining_slots: usize,
+    can_add_more: bool,
+    total_busy_events: i64,
+    write_target_email: String,
+    has_write_target: bool,
+    has_unsynced: bool,
+    unsynced_count: usize,
+    google_creds_saved: bool,
+    google_client_id: String,
+    has_google_secret: bool,
+    google_calendar_id: String,
+    agent_oauth_prompt: String,
+    // Stage 2: Video
+    video_stage_title: String,
+    video_stage_summary: String,
+    video_is_google_meet: bool,
+    video_is_jitsi: bool,
+    video_is_static: bool,
+    can_use_google_meet: bool,
     static_video_url: String,
+    // Stage 3: Delivery (Invites + Alerts)
+    delivery_stage_badge: String,
+    delivery_stage_active: bool,
+    delivery_stage_summary: String,
+    google_invites_active: bool,
     has_resend_key: bool,
     has_smtp_url: bool,
     email_status_label: String,
@@ -1379,18 +1857,28 @@ struct AdminCalendarsTemplate {
     has_telegram_token: bool,
     telegram_chat_id: String,
     telegram_enabled: bool,
-    google_connected: bool,
-    google_creds_saved: bool,
-    google_account_email: String,
-    google_cached_count: i64,
-    google_client_id: String,
-    has_google_secret: bool,
-    google_calendar_id: String,
-    agent_oauth_prompt: String,
-    unsynced_count: usize,
-    buffer_minutes: i64,
-    daily_cap: i64,
+    telegram_active: bool,
+    telegram_status_text: String,
+    agent_telegram_prompt: String,
+    // Workspace: Working Hours + Date Overrides
+    buffer_options: Vec<SelectOptionVm>,
+    cap_options: Vec<SelectOptionVm>,
     days: Vec<DayRuleVm>,
+    overrides: Vec<FocusBlockVm>,
+    overrides_count: usize,
+    default_override_date: String,
+}
+
+fn shorten_ics_display(url: &str) -> String {
+    if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
+        let host = parsed.host_str().unwrap_or("ics");
+        let path = parsed.path();
+        if path.len() > 22 {
+            return format!("{host}/...ics");
+        }
+        return format!("{host}{path}");
+    }
+    url.chars().take(36).collect()
 }
 
 async fn admin_calendars_page(
@@ -1401,7 +1889,8 @@ async fn admin_calendars_page(
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
-    let (settings, rules, unsynced_count, ics_cached_count, google_cached_count) = {
+    let now = Utc::now();
+    let (settings, rules, unsynced_count, raw_sources, focus_blocks) = {
         let db = match state.db.lock() {
             Ok(d) => d,
             Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
@@ -1412,8 +1901,9 @@ async fn admin_calendars_page(
             db.list_unsynced_upcoming_bookings()
                 .map(|v| v.len())
                 .unwrap_or(0),
-            db.count_ics_cached_blocks().unwrap_or(0),
-            db.count_google_cached_blocks().unwrap_or(0),
+            db.list_calendar_sources().unwrap_or_default(),
+            db.list_focus_blocks(now - Duration::hours(1))
+                .unwrap_or_default(),
         )
     };
 
@@ -1435,17 +1925,122 @@ async fn admin_calendars_page(
         })
         .collect();
 
-    let is_advanced = settings.calendar_mode == "advanced";
-    let active_tab = match q.tab.as_deref() {
-        Some("google") => "google".to_string(),
-        Some("quick") => "quick".to_string(),
-        _ => {
-            if is_advanced {
-                "google".to_string()
+    let host_tz = parse_tz(&settings.host_timezone);
+    let overrides: Vec<FocusBlockVm> = focus_blocks
+        .into_iter()
+        .map(|b| {
+            let s_loc = b.start_utc.with_timezone(&host_tz);
+            let e_loc = b.end_utc.with_timezone(&host_tz);
+            let window_label = if s_loc.date_naive() == e_loc.date_naive() {
+                format!(
+                    "{} · {} – {}",
+                    s_loc.format("%a, %b %d %Y"),
+                    s_loc.format("%H:%M"),
+                    e_loc.format("%H:%M")
+                )
             } else {
-                "quick".to_string()
+                format!(
+                    "{} {} – {} {}",
+                    s_loc.format("%b %d"),
+                    s_loc.format("%H:%M"),
+                    e_loc.format("%b %d"),
+                    e_loc.format("%H:%M")
+                )
+            };
+            FocusBlockVm {
+                id: b.id,
+                title: if b.title.trim().is_empty() {
+                    "Blocked time".to_string()
+                } else {
+                    b.title
+                },
+                window_label,
             }
-        }
+        })
+        .collect();
+    let overrides_count = overrides.len();
+    let default_override_date = now
+        .with_timezone(&host_tz)
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+
+    let mut google_idx = 0usize;
+    let mut active_sources_count = 0usize;
+    let mut total_busy_events = 0i64;
+    let mut write_target_email = String::new();
+
+    let sources: Vec<CalendarSourceVm> = raw_sources
+        .into_iter()
+        .map(|src| {
+            let is_google = src.kind == "google_oauth";
+            let badge_code = if is_google {
+                google_idx += 1;
+                format!("G{google_idx}")
+            } else {
+                "ICS".to_string()
+            };
+            if src.check_conflicts {
+                active_sources_count += 1;
+                total_busy_events += src.cached_count;
+            }
+            if is_google && src.is_write_target {
+                write_target_email = src.account_email.clone();
+            }
+            let meta_line = if is_google {
+                let acct = if src.account_email.is_empty() {
+                    "Google Account".to_string()
+                } else {
+                    src.account_email.clone()
+                };
+                format!("{acct} · Google OAuth · {} busy", src.cached_count)
+            } else {
+                format!(
+                    "{} · iCal .ics · {} busy · Recurring",
+                    shorten_ics_display(&src.ics_url),
+                    src.cached_count
+                )
+            };
+            CalendarSourceVm {
+                id: src.id,
+                badge_code,
+                label: src.label,
+                is_google,
+                is_write_target: is_google && src.is_write_target,
+                check_conflicts: src.check_conflicts,
+                meta_line,
+                last_error: src.last_error,
+            }
+        })
+        .collect();
+
+    let sources_count = sources.len();
+    let remaining_slots = MAX_CALENDAR_SOURCES.saturating_sub(sources_count);
+    let has_write_target = !write_target_email.is_empty()
+        || sources.iter().any(|s| s.is_google && s.is_write_target);
+
+    let can_use_google_meet = has_write_target && settings.google_write_sync;
+    let video_is_google_meet = can_use_google_meet && settings.google_auto_meet;
+    let video_is_static = !video_is_google_meet
+        && settings.simple_video_mode == "static"
+        && !settings.static_video_url.trim().is_empty();
+    let video_is_jitsi = !video_is_google_meet && !video_is_static;
+
+    let (video_stage_title, video_stage_summary) = if video_is_google_meet {
+        (
+            "Auto Google Meet".to_string(),
+            "Unique Meet link created on write target per booking".to_string(),
+        )
+    } else if video_is_static {
+        (
+            "Custom Video URL".to_string(),
+            settings.static_video_url.clone(),
+        )
+    } else {
+        (
+            "Auto-Jitsi Room".to_string(),
+            "Unique meet.jit.si room generated per booking (0 setup)".to_string(),
+        )
     };
 
     let base = settings.public_base_url.trim_end_matches('/');
@@ -1459,11 +2054,19 @@ async fn admin_calendars_page(
          1. Enable Google Calendar API in Google Cloud.\n\
          2. Create an OAuth 2.0 Web Client with Authorized Redirect URI: {callback_url}\n\
          3. Add scopes: calendar.events, calendar.readonly, userinfo.email (and add my email as test user if in Testing mode).\n\
-         4. Give me the Client ID and Client Secret so I can paste them at {base}/admin/calendars?tab=google and click Sign in with Google."
+         4. Give me the Client ID and Client Secret so I can paste them at {base}/admin/calendars?stage=sync-google and connect my Google accounts."
+    );
+    let agent_telegram_prompt = format!(
+        "Help me set up instant Telegram booking notifications for my self-hosted RustCal at {base}.\n\
+         1. Walk me through creating a bot in @BotFather (/newbot, e.g. \"RustCal Alerts\"), ask me to paste the Bot Token here, and ask me to open the new bot in Telegram and tap Start (/start) once.\n\
+         2. Call https://api.telegram.org/bot<TOKEN>/getUpdates to automatically extract my numeric chat_id, then send a test ping via sendMessage to confirm it delivers.\n\
+         3. Give me the Bot Token and numeric Chat ID (or enter and save them at {base}/admin/calendars?stage=delivery) with Telegram notifications enabled."
     );
 
     let effective_email = if !settings.host_email.trim().is_empty() {
         settings.host_email.clone()
+    } else if !write_target_email.trim().is_empty() {
+        write_target_email.clone()
     } else if !settings.google_account_email.trim().is_empty() {
         settings.google_account_email.clone()
     } else {
@@ -1471,50 +2074,271 @@ async fn admin_calendars_page(
     };
 
     let (email_configured, email_status_label) = if !settings.resend_api_key.is_empty() {
-        (true, "Resend active".to_string())
+        (true, "Resend".to_string())
     } else if !settings.smtp_url.is_empty() {
-        (true, "SMTP active".to_string())
+        (true, "SMTP".to_string())
     } else {
-        (false, "Email not set".to_string())
+        (false, "Not configured".to_string())
     };
+
+    let google_invites_active = has_write_target && settings.google_write_sync;
+    let delivery_stage_active = google_invites_active || email_configured;
+    let delivery_stage_badge = if delivery_stage_active {
+        "Active".to_string()
+    } else {
+        "Download .ics".to_string()
+    };
+    let delivery_stage_summary = if google_invites_active && email_configured {
+        format!("Google Invites + {email_status_label} to guest & {effective_email}")
+    } else if google_invites_active {
+        format!("Google Invites to guest & {effective_email}")
+    } else if email_configured {
+        format!("{email_status_label} invites to guest & {effective_email}")
+    } else {
+        "Guests download a calendar invite on confirmation · Add email or Google".to_string()
+    };
+
+    let has_telegram_token = !settings.telegram_bot_token.trim().is_empty();
+    let telegram_active = settings.telegram_enabled
+        && has_telegram_token
+        && !settings.telegram_chat_id.trim().is_empty();
+    let telegram_status_text = if telegram_active {
+        "Telegram: Active".to_string()
+    } else if has_telegram_token && settings.telegram_chat_id.trim().is_empty() {
+        "Telegram: Needs Chat ID".to_string()
+    } else {
+        "Telegram: Not configured".to_string()
+    };
+
+    let open_stage = match q.stage.as_deref() {
+        Some("video") => "video".to_string(),
+        Some("delivery") => "delivery".to_string(),
+        _ => String::new(),
+    };
+    let open_oauth_details =
+        q.stage.as_deref() == Some("sync-google") || q.tab.as_deref() == Some("google");
+    let schedule_tab = if q.tab.as_deref() == Some("overrides") {
+        "overrides".to_string()
+    } else {
+        "hours".to_string()
+    };
+
+    let host_tz_name = settings.host_timezone.clone();
 
     render_html(AdminCalendarsTemplate {
         asset_v: asset_version(),
         host_label: format_host_label(&settings),
         host_email: settings.host_email,
         effective_email,
-        host_timezone: settings.host_timezone,
+        timezones: build_tz_options(&host_tz_name),
+        host_timezone: host_tz_name,
         public_domain,
         flash: q.flash.unwrap_or_default(),
         flash_error: q.err.unwrap_or_default(),
-        active_tab,
-        ics_connected: !settings.ics_busy_url.trim().is_empty(),
-        ics_busy_url: settings.ics_busy_url,
-        ics_cached_count,
-        simple_video_mode: settings.simple_video_mode,
+        open_stage,
+        open_oauth_details,
+        schedule_tab,
+        sources,
+        sources_count,
+        active_sources_count,
+        remaining_slots,
+        can_add_more: remaining_slots > 0,
+        total_busy_events,
+        write_target_email,
+        has_write_target,
+        has_unsynced: unsynced_count > 0,
+        unsynced_count,
+        google_creds_saved: !settings.google_client_id.is_empty()
+            && !settings.google_client_secret.is_empty(),
+        google_client_id: settings.google_client_id,
+        has_google_secret: !settings.google_client_secret.is_empty(),
+        google_calendar_id: settings.google_calendar_id,
+        agent_oauth_prompt,
+        video_stage_title,
+        video_stage_summary,
+        video_is_google_meet,
+        video_is_jitsi,
+        video_is_static,
+        can_use_google_meet,
         static_video_url: settings.static_video_url,
+        delivery_stage_badge,
+        delivery_stage_active,
+        delivery_stage_summary,
+        google_invites_active,
         has_resend_key: !settings.resend_api_key.is_empty(),
         has_smtp_url: !settings.smtp_url.is_empty(),
         email_status_label,
         email_configured,
         smtp_from: settings.smtp_from,
-        has_telegram_token: !settings.telegram_bot_token.is_empty(),
+        has_telegram_token,
         telegram_chat_id: settings.telegram_chat_id,
         telegram_enabled: settings.telegram_enabled,
-        google_connected: !settings.google_refresh_token.is_empty(),
-        google_creds_saved: !settings.google_client_id.is_empty()
-            && !settings.google_client_secret.is_empty(),
-        google_account_email: settings.google_account_email,
-        google_cached_count,
-        google_client_id: settings.google_client_id,
-        has_google_secret: !settings.google_client_secret.is_empty(),
-        google_calendar_id: settings.google_calendar_id,
-        agent_oauth_prompt,
-        unsynced_count,
-        buffer_minutes: settings.buffer_minutes,
-        daily_cap: settings.daily_cap,
+        telegram_active,
+        telegram_status_text,
+        agent_telegram_prompt,
+        buffer_options: build_buffer_options(settings.buffer_minutes),
+        cap_options: build_cap_options(settings.daily_cap),
         days,
+        overrides,
+        overrides_count,
+        default_override_date,
     })
+}
+
+async fn admin_refresh_all_calendars(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    match refresh_all_calendar_sources(&state).await {
+        Ok((cal_count, event_count)) => Redirect::to(&format!(
+            "/admin/calendars?flash={}",
+            urlencoding::encode(&format!(
+                "Synced {event_count} busy events across {cal_count} active calendar(s)."
+            ))
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?err={}",
+            urlencoding::encode(&format!("Calendar refresh issue: {err}"))
+        ))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddIcsSourceForm {
+    #[serde(default)]
+    label: String,
+    ics_url: String,
+}
+
+async fn admin_add_ics_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<AddIcsSourceForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let added = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| db.add_ics_source(&form.label, &form.ics_url));
+
+    let src = match added {
+        Ok(s) => s,
+        Err(err) => {
+            return Redirect::to(&format!(
+                "/admin/calendars?err={}",
+                urlencoding::encode(&err)
+            ))
+            .into_response();
+        }
+    };
+
+    if let Ok(mut guard) = state.last_external_sync.lock() {
+        *guard = None;
+    }
+
+    match refresh_all_calendar_sources(&state).await {
+        Ok((_, total)) => Redirect::to(&format!(
+            "/admin/calendars?flash={}",
+            urlencoding::encode(&format!(
+                "Connected '{}' ({total} busy events synced).",
+                src.label
+            ))
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?err={}",
+            urlencoding::encode(&format!("Feed saved, but sync check failed: {err}"))
+        ))
+        .into_response(),
+    }
+}
+
+async fn admin_toggle_calendar_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let res = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| db.toggle_calendar_source(id));
+    match res {
+        Ok(enabled) => Redirect::to(&format!(
+            "/admin/calendars?flash={}",
+            urlencoding::encode(if enabled {
+                "Conflict checking enabled for calendar."
+            } else {
+                "Conflict checking paused for calendar."
+            })
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response(),
+    }
+}
+
+async fn admin_set_write_target_calendar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let res = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| db.set_write_target_calendar(id));
+    match res {
+        Ok(()) => Redirect::to(
+            "/admin/calendars?flash=Primary+write+target+and+Auto+Meet+calendar+updated.",
+        )
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response(),
+    }
+}
+
+async fn admin_delete_calendar_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let res = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| db.delete_calendar_source(id));
+    match res {
+        Ok(()) => Redirect::to("/admin/calendars?flash=Calendar+removed.").into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1532,33 +2356,92 @@ async fn admin_quick_connect_ics(
         return Redirect::to("/admin/login").into_response();
     }
     let trimmed = form.ics_busy_url.trim();
-    if let Ok(db) = state.db.lock() {
-        let _ = db.save_quick_connect_ics(trimmed);
-    }
     if trimmed.is_empty() {
         return Redirect::to(
-            "/admin/calendars?tab=quick&flash=Quick+Connect+cleared.+Using+SQLite+availability+only.",
+            "/admin/calendars?flash=Calendar+feed+URL+is+empty.",
         )
         .into_response();
     }
-    match refresh_ics_busy_cache(&state).await {
-        Ok(count) => Redirect::to(&format!(
-            "/admin/calendars?tab=quick&flash={}",
+    let added = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| db.add_ics_source("", trimmed));
+    if let Err(err) = added {
+        return Redirect::to(&format!(
+            "/admin/calendars?err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response();
+    }
+    if let Ok(mut guard) = state.last_external_sync.lock() {
+        *guard = None;
+    }
+    match refresh_all_calendar_sources(&state).await {
+        Ok((_, count)) => Redirect::to(&format!(
+            "/admin/calendars?flash={}",
             urlencoding::encode(&format!(
-                "Calendar connected! Synced {count} busy events from your .ics feed."
+                "iCal connected! Synced {count} busy events."
             ))
         ))
         .into_response(),
         Err(err) => Redirect::to(&format!(
-            "/admin/calendars?tab=quick&err={}",
+            "/admin/calendars?err={}",
             urlencoding::encode(&format!("Link saved, but sync check failed: {err}"))
         ))
         .into_response(),
     }
 }
 
+async fn admin_refresh_ics_busy(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    match refresh_ics_busy_cache(&state).await {
+        Ok(count) => Redirect::to(&format!(
+            "/admin/calendars?flash={}",
+            urlencoding::encode(&format!("Synced {count} busy events from your .ics feed."))
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?err={}",
+            urlencoding::encode(&format!("iCal busy sync failed: {err}"))
+        ))
+        .into_response(),
+    }
+}
+
+async fn admin_activate_google_mode(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let connected = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_settings().ok())
+        .map(|s| !s.google_refresh_token.trim().is_empty())
+        .unwrap_or(false);
+    if !connected {
+        return Redirect::to(
+            "/admin/calendars?stage=sync-google&err=Connect+Google+OAuth+first.",
+        )
+        .into_response();
+    }
+    if let Ok(db) = state.db.lock() {
+        let _ = db.set_calendar_mode("advanced");
+    }
+    if let Ok(mut guard) = state.last_external_sync.lock() {
+        *guard = None;
+    }
+    let _ = refresh_google_busy_cache(&state).await;
+    Redirect::to("/admin/calendars?flash=Switched+to+Google+Calendar+OAuth+mode.").into_response()
+}
+
 #[derive(Deserialize)]
 struct VideoModeForm {
+    #[serde(default)]
+    video_provider: String,
     #[serde(default)]
     simple_video_mode: String,
     #[serde(default)]
@@ -1573,10 +2456,21 @@ async fn admin_save_video(
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
-    if let Ok(db) = state.db.lock() {
-        let _ = db.update_video_mode(&form.simple_video_mode, &form.static_video_url);
+    let provider = if !form.video_provider.trim().is_empty() {
+        form.video_provider.trim()
+    } else {
+        form.simple_video_mode.trim()
+    };
+    if provider == "static" && form.static_video_url.trim().is_empty() {
+        return Redirect::to(
+            "/admin/calendars?stage=video&err=Enter+a+valid+meeting+URL+for+Custom+Video.",
+        )
+        .into_response();
     }
-    Redirect::to("/admin/calendars?flash=Video+room+preference+saved.").into_response()
+    if let Ok(db) = state.db.lock() {
+        let _ = db.update_video_preference(provider, &form.static_video_url);
+    }
+    Redirect::to("/admin/calendars?flash=Video+conferencing+preference+updated.").into_response()
 }
 
 #[derive(Deserialize)]
@@ -1615,7 +2509,53 @@ async fn admin_save_notifications(
             form.telegram_enabled.is_some(),
         );
     }
-    Redirect::to("/admin/calendars?flash=Email+and+Telegram+settings+saved.").into_response()
+    Redirect::to("/admin/calendars?flash=Delivery+and+alert+settings+saved.").into_response()
+}
+
+async fn admin_test_telegram(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<NotificationsForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    // Persist any entered token / chat ID first so testing works in 1 click without double-submitting
+    if let Ok(db) = state.db.lock() {
+        let current_from = db
+            .get_settings()
+            .map(|s| s.smtp_from)
+            .unwrap_or_default();
+        let smtp_from = if form.smtp_from.trim().is_empty() {
+            current_from
+        } else {
+            form.smtp_from.clone()
+        };
+        let _ = db.update_notification_channels(
+            &form.host_email,
+            &form.resend_api_key,
+            &form.smtp_url,
+            &smtp_from,
+            &form.telegram_bot_token,
+            &form.telegram_chat_id,
+            true,
+        );
+    }
+
+    match verify_and_test_telegram(&state).await {
+        Ok(chat_id) => Redirect::to(&format!(
+            "/admin/calendars?stage=delivery&flash={}",
+            urlencoding::encode(&format!(
+                "Telegram test ping sent! Connected to chat ID {chat_id}."
+            ))
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?stage=delivery&err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1665,7 +2605,7 @@ async fn admin_save_simple(
             form.activate.is_some(),
         );
     }
-    Redirect::to("/admin/calendars?flash=Simple+Mode+saved.+All+SQLite+bookings+preserved.")
+    Redirect::to("/admin/calendars?flash=Calendar+settings+saved.+All+upcoming+meetings+preserved.")
         .into_response()
 }
 
@@ -1700,7 +2640,7 @@ async fn admin_save_advanced(
             form.activate.is_some(),
         );
     }
-    Redirect::to("/admin/calendars?tab=google&flash=Google+OAuth+settings+saved.+Click+Sign+in+with+Google+to+connect.")
+    Redirect::to("/admin/calendars?stage=sync-google&flash=Google+OAuth+credentials+saved.+Click+Sign+in+with+Google+to+connect.")
         .into_response()
 }
 
@@ -1714,7 +2654,7 @@ async fn admin_google_connect(State(state): State<AppState>, headers: HeaderMap)
     };
     if settings.google_client_id.is_empty() || settings.google_client_secret.is_empty() {
         return Redirect::to(
-            "/admin/calendars?tab=google&err=Enter+and+save+Google+OAuth+Client+ID+%26+Secret+first+(or+copy+the+AI+Agent+setup+prompt+above).",
+            "/admin/calendars?stage=sync-google&err=Enter+and+save+Google+OAuth+Client+ID+%26+Secret+first+(or+copy+the+AI+Agent+setup+prompt+above).",
         )
         .into_response();
     }
@@ -1752,21 +2692,37 @@ async fn admin_google_callback(
     };
     match exchange_google_code(&state, &settings, &code).await {
         Ok((refresh, email)) => {
-            if let Ok(db) = state.db.lock() {
-                let _ = db.save_google_oauth_tokens(&refresh, &email);
+            let add_res = state
+                .db
+                .lock()
+                .map_err(|_| "DB lock".to_string())
+                .and_then(|db| {
+                    db.add_or_update_google_source(
+                        "",
+                        &email,
+                        &settings.google_calendar_id,
+                        &refresh,
+                    )
+                });
+            if let Err(err) = add_res {
+                return Redirect::to(&format!(
+                    "/admin/calendars?err={}",
+                    urlencoding::encode(&err)
+                ))
+                .into_response();
             }
-            let sync_note = match refresh_google_busy_cache(&state).await {
-                Ok(n) => format!("Google Calendar connected and synced {n} busy events."),
-                Err(_) => "Google Calendar connected and Advanced Mode activated.".to_string(),
+            let sync_note = match refresh_all_calendar_sources(&state).await {
+                Ok((_, n)) => format!("Connected {email} and synced {n} busy events."),
+                Err(_) => format!("Connected Google Calendar ({email})."),
             };
             Redirect::to(&format!(
-                "/admin/calendars?tab=google&flash={}",
+                "/admin/calendars?flash={}",
                 urlencoding::encode(&sync_note)
             ))
             .into_response()
         }
         Err(err) => Redirect::to(&format!(
-            "/admin/calendars?flash={}",
+            "/admin/calendars?err={}",
             urlencoding::encode(&err)
         ))
         .into_response(),
@@ -1782,14 +2738,14 @@ async fn admin_refresh_google_busy(
     }
     match refresh_google_busy_cache(&state).await {
         Ok(count) => Redirect::to(&format!(
-            "/admin/calendars?tab=google&flash={}",
+            "/admin/calendars?flash={}",
             urlencoding::encode(&format!(
                 "Synced {count} busy events from Google Calendar."
             ))
         ))
         .into_response(),
         Err(err) => Redirect::to(&format!(
-            "/admin/calendars?tab=google&err={}",
+            "/admin/calendars?err={}",
             urlencoding::encode(&format!("Google Calendar busy sync failed: {err}"))
         ))
         .into_response(),
@@ -1804,7 +2760,7 @@ async fn admin_sync_existing(State(state): State<AppState>, headers: HeaderMap) 
         Ok(count) => Redirect::to(&format!(
             "/admin/calendars?flash={}",
             urlencoding::encode(&format!(
-                "Synced {count} existing SQLite bookings to Google Calendar."
+                "Synced {count} existing bookings to Google Calendar."
             ))
         ))
         .into_response(),
@@ -1850,11 +2806,376 @@ async fn admin_save_availability(
         .get("daily_cap")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(4);
+    let host_tz = form.get("host_timezone").map(|s| s.as_str());
 
     if let Ok(mut db) = state.db.lock() {
-        let _ = db.update_availability(&rules, buffer, cap);
+        let _ = db.update_availability_and_tz(&rules, buffer, cap, host_tz);
     }
-    Redirect::to("/admin/calendars?flash=Weekly+availability+saved.").into_response()
+    Redirect::to("/admin/calendars?flash=Working+hours+and+guardrails+saved.").into_response()
+}
+
+#[derive(Deserialize)]
+struct DateOverrideForm {
+    date: String,
+    #[serde(default)]
+    start_time: String,
+    #[serde(default)]
+    end_time: String,
+    all_day: Option<String>,
+    #[serde(default)]
+    title: String,
+}
+
+async fn admin_add_date_override(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<DateOverrideForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let Ok(date) = NaiveDate::parse_from_str(form.date.trim(), "%Y-%m-%d") else {
+        return Redirect::to("/admin/calendars?tab=overrides&err=Invalid+date+format.")
+            .into_response();
+    };
+    let host_tz_str = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_settings().ok())
+        .map(|s| s.host_timezone)
+        .unwrap_or_else(|| "UTC".to_string());
+    let tz = parse_tz(&host_tz_str);
+
+    let (start_naive, end_naive) = if form.all_day.is_some() {
+        (
+            date.and_hms_opt(0, 0, 0).expect("valid midnight"),
+            (date + Duration::days(1))
+                .and_hms_opt(0, 0, 0)
+                .expect("valid next midnight"),
+        )
+    } else {
+        let st = NaiveTime::parse_from_str(form.start_time.trim(), "%H:%M")
+            .unwrap_or_else(|_| NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        let et = NaiveTime::parse_from_str(form.end_time.trim(), "%H:%M")
+            .unwrap_or_else(|_| NaiveTime::from_hms_opt(18, 0, 0).unwrap());
+        (date.and_time(st), date.and_time(et))
+    };
+
+    let Some(start_utc) = tz
+        .from_local_datetime(&start_naive)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
+    else {
+        return Redirect::to("/admin/calendars?tab=overrides&err=Invalid+start+time.")
+            .into_response();
+    };
+    let Some(end_utc) = tz
+        .from_local_datetime(&end_naive)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
+    else {
+        return Redirect::to("/admin/calendars?tab=overrides&err=Invalid+end+time.")
+            .into_response();
+    };
+    if end_utc <= start_utc {
+        return Redirect::to(
+            "/admin/calendars?tab=overrides&err=End+time+must+be+after+start+time.",
+        )
+        .into_response();
+    }
+
+    let label = if form.title.trim().is_empty() {
+        "Date Override (Unavailable)".to_string()
+    } else {
+        form.title.trim().to_string()
+    };
+    if let Ok(db) = state.db.lock() {
+        let _ = db.add_busy_block("focus", &label, start_utc, end_utc);
+    }
+    Redirect::to("/admin/calendars?tab=overrides&flash=Date+override+added.").into_response()
+}
+
+async fn admin_delete_date_override(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    if let Ok(db) = state.db.lock() {
+        let _ = db.delete_focus_block(id);
+    }
+    Redirect::to("/admin/calendars?tab=overrides&flash=Date+override+removed.").into_response()
+}
+
+// ---------- Admin Appearance & Theme Customization ----------
+
+#[derive(Template)]
+#[template(path = "admin_appearance.html")]
+struct AdminAppearanceTemplate {
+    asset_v: &'static str,
+    host_label: String,
+    host_name: String,
+    host_initial: String,
+    public_domain: String,
+    sample_slug: String,
+    sample_title: String,
+    sample_duration: i64,
+    host_timezone: String,
+    flash: String,
+    flash_error: String,
+    is_editorial: bool,
+    is_centered: bool,
+    is_sidebar: bool,
+    layout_theme: String,
+    layout_theme_label: String,
+    brand_name: String,
+    brand_preview_name: String,
+    brand_monogram: String,
+    accent_color: String,
+    secondary_color: String,
+    secondary_auto: bool,
+    bg_pattern: String,
+    bg_opacity: i64,
+    has_bg_image: bool,
+    bg_image_data_uri: String,
+    bg_image_filename: String,
+    is_bg_none: bool,
+    is_bg_dots: bool,
+    is_bg_grid: bool,
+    is_bg_topo: bool,
+    is_bg_mesh: bool,
+    is_bg_custom: bool,
+    is_tone_warm: bool,
+    is_tone_crisp: bool,
+    is_tone_slate: bool,
+    is_tone_carbon: bool,
+    surface_tone: String,
+    is_corner_sharp: bool,
+    is_corner_rounded: bool,
+    is_corner_pill: bool,
+    corner_style: String,
+    hide_powered_by: bool,
+    monogram_fallback: bool,
+    has_custom_logo: bool,
+    logo_data_uri: String,
+    logo_filename: String,
+}
+
+async fn admin_appearance_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AdminFlashQuery>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let (settings, sample_meeting) = {
+        let db = match state.db.lock() {
+            Ok(d) => d,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
+        };
+        let settings = db.get_settings().expect("settings");
+        let sample = db.list_meeting_types().ok().and_then(|v| v.into_iter().next());
+        (settings, sample)
+    };
+
+    let (sample_slug, sample_title, sample_duration) = match sample_meeting {
+        Some(m) => (m.slug, m.title, m.duration_minutes),
+        None => ("30m".to_string(), "Meeting".to_string(), 30),
+    };
+
+    let base = settings.public_base_url.trim_end_matches('/');
+    let public_domain = base
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .to_string();
+    let host_initial = settings
+        .host_name
+        .chars()
+        .next()
+        .unwrap_or('A')
+        .to_uppercase()
+        .to_string();
+    let is_centered = settings.layout_theme == "centered";
+    let is_sidebar = settings.layout_theme == "sidebar";
+    let is_editorial = !is_centered && !is_sidebar;
+    let layout_theme_label = if is_centered {
+        "Minimal Centered".to_string()
+    } else if is_sidebar {
+        "Studio Sidebar".to_string()
+    } else {
+        "Editorial Split".to_string()
+    };
+    let brand_preview_name = if settings.brand_name.trim().is_empty() {
+        "RustCal".to_string()
+    } else {
+        settings.brand_name.clone()
+    };
+    let brand_monogram = compute_monogram(&settings.brand_name, &settings.host_name);
+    let accent_color = sanitize_hex_color(&settings.accent_color);
+    let secondary_color = sanitize_hex_color_or(&settings.secondary_color, "#FFF1EB");
+    let is_bg_dots = settings.bg_pattern == "dots";
+    let is_bg_grid = settings.bg_pattern == "grid";
+    let is_bg_topo = settings.bg_pattern == "topo";
+    let is_bg_mesh = settings.bg_pattern == "mesh";
+    let is_bg_custom = settings.bg_pattern == "custom";
+    let is_bg_none = !is_bg_dots && !is_bg_grid && !is_bg_topo && !is_bg_mesh && !is_bg_custom;
+    let is_tone_crisp = settings.surface_tone == "crisp";
+    let is_tone_slate = settings.surface_tone == "slate";
+    let is_tone_carbon = settings.surface_tone == "carbon";
+    let is_tone_warm = !is_tone_crisp && !is_tone_slate && !is_tone_carbon;
+    let is_corner_sharp = settings.corner_style == "sharp";
+    let is_corner_pill = settings.corner_style == "pill";
+    let is_corner_rounded = !is_corner_sharp && !is_corner_pill;
+
+    render_html(AdminAppearanceTemplate {
+        asset_v: asset_version(),
+        host_label: format_host_label(&settings),
+        host_name: settings.host_name,
+        host_initial,
+        public_domain,
+        sample_slug,
+        sample_title,
+        sample_duration,
+        host_timezone: settings.host_timezone,
+        flash: q.flash.unwrap_or_default(),
+        flash_error: q.err.unwrap_or_default(),
+        is_editorial,
+        is_centered,
+        is_sidebar,
+        layout_theme: settings.layout_theme,
+        layout_theme_label,
+        brand_name: settings.brand_name,
+        brand_preview_name,
+        brand_monogram,
+        accent_color,
+        secondary_color,
+        secondary_auto: settings.secondary_auto,
+        bg_pattern: settings.bg_pattern,
+        bg_opacity: settings.bg_opacity.clamp(0, 40),
+        has_bg_image: !settings.bg_image_data_uri.trim().is_empty(),
+        bg_image_data_uri: settings.bg_image_data_uri,
+        bg_image_filename: settings.bg_image_filename,
+        is_bg_none,
+        is_bg_dots,
+        is_bg_grid,
+        is_bg_topo,
+        is_bg_mesh,
+        is_bg_custom,
+        is_tone_warm,
+        is_tone_crisp,
+        is_tone_slate,
+        is_tone_carbon,
+        surface_tone: settings.surface_tone,
+        is_corner_sharp,
+        is_corner_rounded,
+        is_corner_pill,
+        corner_style: settings.corner_style,
+        hide_powered_by: settings.hide_powered_by,
+        monogram_fallback: settings.monogram_fallback,
+        has_custom_logo: !settings.logo_data_uri.trim().is_empty(),
+        logo_data_uri: settings.logo_data_uri,
+        logo_filename: settings.logo_filename,
+    })
+}
+
+#[derive(Deserialize)]
+struct AppearanceForm {
+    #[serde(default)]
+    layout_theme: String,
+    #[serde(default)]
+    brand_name: String,
+    #[serde(default)]
+    accent_color: String,
+    #[serde(default)]
+    secondary_color: String,
+    #[serde(default)]
+    secondary_auto: String,
+    #[serde(default)]
+    bg_pattern: String,
+    #[serde(default = "default_bg_opacity")]
+    bg_opacity: i64,
+    #[serde(default)]
+    surface_tone: String,
+    #[serde(default)]
+    corner_style: String,
+    hide_powered_by: Option<String>,
+    monogram_fallback: Option<String>,
+    #[serde(default)]
+    logo_data_uri: String,
+    #[serde(default)]
+    logo_filename: String,
+    #[serde(default)]
+    clear_logo: String,
+    #[serde(default)]
+    bg_image_data_uri: String,
+    #[serde(default)]
+    bg_image_filename: String,
+    #[serde(default)]
+    clear_bg_image: String,
+}
+
+fn default_bg_opacity() -> i64 {
+    15
+}
+
+async fn admin_save_appearance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<AppearanceForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let res = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| {
+            db.update_appearance_v2(AppearanceV2Update {
+                layout_theme: &form.layout_theme,
+                brand_name: &form.brand_name,
+                accent_color: &form.accent_color,
+                secondary_color: &form.secondary_color,
+                secondary_auto: form.secondary_auto.trim() != "0",
+                bg_pattern: &form.bg_pattern,
+                bg_opacity: form.bg_opacity,
+                surface_tone: &form.surface_tone,
+                corner_style: &form.corner_style,
+                hide_powered_by: form.hide_powered_by.is_some(),
+                monogram_fallback: form.monogram_fallback.is_some(),
+                logo_data_uri: &form.logo_data_uri,
+                logo_filename: &form.logo_filename,
+                clear_logo: form.clear_logo.trim() == "1",
+                bg_image_data_uri: &form.bg_image_data_uri,
+                bg_image_filename: &form.bg_image_filename,
+                clear_bg_image: form.clear_bg_image.trim() == "1",
+            })
+        });
+
+    match res {
+        Ok(()) => Redirect::to("/admin/appearance?flash=Appearance+and+theme+settings+saved.")
+            .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/appearance?err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response(),
+    }
+}
+
+async fn admin_reset_appearance(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    if let Ok(db) = state.db.lock() {
+        let _ = db.reset_appearance();
+    }
+    Redirect::to("/admin/appearance?flash=Appearance+reset+to+Editorial+Split+default.")
+        .into_response()
 }
 
 struct McpToolVm {
@@ -1951,23 +3272,23 @@ async fn admin_mcp_page(
         },
         McpToolVm {
             name: "create_burn_link",
-            description: "Mints a 1-time invite URL with optional evening override.",
-            example: "\"Create 1-time link for Dmitry with evening slots\"",
+            description: "Creates a single-use personal invite link with optional evening hours.",
+            example: "\"Create a personal invite for Emma Clarke with evening hours\"",
         },
         McpToolVm {
             name: "list_bookings",
-            description: "Lists upcoming confirmed bookings from SQLite.",
+            description: "Lists upcoming confirmed bookings.",
             example: "\"Who am I meeting on Jan 14?\"",
         },
         McpToolVm {
             name: "block_focus_time",
-            description: "Inserts a local busy block to protect deep-work hours.",
+            description: "Blocks a time window to protect deep-work hours.",
             example: "\"Block Friday morning for deep work\"",
         },
         McpToolVm {
             name: "reschedule_booking",
-            description: "Moves an existing booking and dispatches updated .ics invites.",
-            example: "\"Move Dmitry's sync to 16:30\"",
+            description: "Moves an existing booking and sends updated calendar invites.",
+            example: "\"Move Jordan's call to 16:30\"",
         },
         McpToolVm {
             name: "upsert_meeting_type",

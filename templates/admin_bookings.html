@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Bookings &amp; Burn Links — RustCal</title>
+  <title>Bookings &amp; Links — RustCal</title>
   <link rel="stylesheet" href="/static/{{ asset_v }}/app.css">
 </head>
 <body class="page-shell">
@@ -12,6 +12,7 @@
     <nav class="admin-nav">
       <a class="nav-tab active" href="/admin">Bookings &amp; Links</a>
       <a class="nav-tab" href="/admin/calendars">Calendars &amp; Mode</a>
+      <a class="nav-tab" href="/admin/appearance">Appearance</a>
       <a class="nav-tab" href="/admin/mcp">MCP &amp; Agent</a>
     </nav>
     <div style="display: flex; align-items: center; gap: 8px;">
@@ -28,7 +29,7 @@
     {% endif %}
 
     {% if !flash.is_empty() %}
-    <div class="banner banner-success">
+    <div class="banner banner-success" {% if !flash_copy_url.is_empty() %}data-auto-copy="{{ flash_copy_url }}"{% endif %}>
       <span>{{ flash }}</span>
       {% if !flash_copy_url.is_empty() %}
       <button type="button" class="btn btn-sm" data-copy="{{ flash_copy_url }}">Copy Link</button>
@@ -36,332 +37,322 @@
     </div>
     {% endif %}
 
-    <!-- Mint 1-Time Burn Link -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h1 class="card-title">Generate 1-Time Burn Link</h1>
-          <p class="card-subtitle">Mint a single-use invite URL stored in SQLite that expires immediately after booking.</p>
-        </div>
-        <span class="badge mono">POST /admin/links</span>
-      </div>
-
-      <form method="post" action="/admin/links" class="inline-form-row">
-        <div class="field" style="margin: 0;">
-          <label for="guest_name">Guest Name</label>
-          <input id="guest_name" name="guest_name" type="text" required placeholder="Dmitry">
-        </div>
-        <div class="field" style="margin: 0;">
-          <label for="meeting_slug">Meeting Type</label>
-          <select id="meeting_slug" name="meeting_slug">
-            {% for mt in meeting_types %}
-            <option value="{{ mt.slug }}">{{ mt.duration_minutes }} min · {{ mt.title }}</option>
-            {% endfor %}
-          </select>
-        </div>
-        <label class="checkbox-row" style="padding-bottom: 10px;">
-          <input type="checkbox" name="evening_override" value="1">
-          <span>Unlock evening override (18:00–21:00)</span>
-        </label>
-        <button type="submit" class="btn btn-primary">Create 1-Time Link</button>
-      </form>
-    </section>
-
-    <!-- Meeting Types with Explicit Inline Editing -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title">Meeting Types</h2>
-          <p class="card-subtitle">Manage your booking links (e.g. /15m, /30m, /60m) with explicit inline editing.</p>
-        </div>
-        <a class="btn btn-primary btn-sm" href="/admin?new_mt=1#mt-new">+ New Meeting Type</a>
-      </div>
-
-      {% if show_new_mt %}
-      <div id="mt-new" class="inline-edit-panel">
-        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
-          <strong style="font-family: var(--font-display); font-size: 15px;">New Meeting Type</strong>
-          <span class="badge mono">Create</span>
-        </div>
-        <form method="post" action="/admin/meeting-types">
-          <div class="grid-2" style="gap: 12px;">
-            <div class="field" style="margin: 0;">
-              <label for="new_slug">URL Slug</label>
-              <div class="slug-input-group">
-                <span class="slug-prefix">/</span>
-                <input id="new_slug" name="slug" type="text" required placeholder="15m">
-              </div>
-            </div>
-            <div class="field" style="margin: 0;">
-              <label for="new_title">Title</label>
-              <input id="new_title" name="title" type="text" required placeholder="Quick Intro Call">
-            </div>
+    <!-- Option A: Agenda + Links Split Workspace -->
+    <div class="bookings-split-grid">
+      <!-- Left Main Column: Upcoming Meetings -->
+      <section class="card" style="margin-bottom: 0;" aria-label="Upcoming meetings">
+        <div class="card-header" style="padding-bottom: 14px; border-bottom: 1px solid var(--outline-variant);">
+          <div>
+            <h1 class="card-title" style="font-size: 20px;">Upcoming Meetings</h1>
+            <p class="card-subtitle">Your confirmed calls for today and upcoming days.</p>
           </div>
+          <span class="badge">{{ total_upcoming }} scheduled</span>
+        </div>
 
-          <div class="field" style="margin-top: 12px;">
-            <label for="new_duration">Duration</label>
-            <div class="duration-pills">
-              <button type="button" class="duration-pill active" data-duration-pill="15">15 min</button>
-              <button type="button" class="duration-pill" data-duration-pill="30">30 min</button>
-              <button type="button" class="duration-pill" data-duration-pill="45">45 min</button>
-              <button type="button" class="duration-pill" data-duration-pill="60">60 min</button>
-              <input id="new_duration" name="duration_minutes" type="number" required value="15" min="10" max="240" step="5" class="time-input" style="width: 82px !important;">
-              <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">min</span>
-            </div>
+        {% if total_upcoming == 0 %}
+        <div class="agenda-empty">
+          <div style="font-family: var(--font-display); font-weight: 700; font-size: 15px; margin-bottom: 6px;">No upcoming meetings yet</div>
+          <p class="card-subtitle" style="margin-bottom: 14px;">Share your public booking page or create a personal single-use invite on the right.</p>
+          <div class="copy-bar" style="max-width: 440px; margin: 0 auto;">
+            <a href="{{ public_booking_url }}" target="_blank" rel="noopener" class="mono" style="font-size: 13px;">{{ public_booking_url }}</a>
+            <button type="button" class="btn btn-sm btn-primary" data-copy="{{ public_booking_url }}">Copy Link</button>
           </div>
-
-          <div class="grid-2" style="gap: 12px;">
-            <div class="field" style="margin: 0;">
-              <label for="new_loc">Location</label>
-              <input id="new_loc" name="location_label" type="text" value="Google Meet / Auto-Jitsi">
-            </div>
-            <div class="field" style="margin: 0;">
-              <label for="new_desc">Description</label>
-              <input id="new_desc" name="description" type="text" placeholder="Short description shown on the booking page">
-            </div>
-          </div>
-
-          <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px;">
-            <a class="btn btn-sm" href="/admin">Cancel</a>
-            <button type="submit" class="btn btn-primary btn-sm">Create Meeting Type</button>
-          </div>
-        </form>
-      </div>
-      {% endif %}
-
-      {% for mt in all_meeting_types %}
-        {% if mt.id == editing_id %}
-        <div id="mt-{{ mt.id }}" class="inline-edit-panel">
-          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
-            <strong style="font-family: var(--font-display); font-size: 15px;">
-              Editing <span class="mono" style="color: var(--primary);">/{{ mt.slug }}</span>
-            </strong>
-            <span class="badge mono">Inline Edit</span>
-          </div>
-          <form method="post" action="/admin/meeting-types">
-            <input type="hidden" name="id" value="{{ mt.id }}">
-            <div class="grid-2" style="gap: 12px;">
-              <div class="field" style="margin: 0;">
-                <label for="edit_slug_{{ mt.id }}">URL Slug</label>
-                <div class="slug-input-group">
-                  <span class="slug-prefix">/</span>
-                  <input id="edit_slug_{{ mt.id }}" name="slug" type="text" required value="{{ mt.slug }}">
-                </div>
-              </div>
-              <div class="field" style="margin: 0;">
-                <label for="edit_title_{{ mt.id }}">Title</label>
-                <input id="edit_title_{{ mt.id }}" name="title" type="text" required value="{{ mt.title }}">
-              </div>
-            </div>
-
-            <div class="field" style="margin-top: 12px;">
-              <label for="edit_dur_{{ mt.id }}">Duration</label>
-              <div class="duration-pills">
-                <button type="button" class="duration-pill{% if mt.duration_minutes == 15 %} active{% endif %}" data-duration-pill="15">15 min</button>
-                <button type="button" class="duration-pill{% if mt.duration_minutes == 30 %} active{% endif %}" data-duration-pill="30">30 min</button>
-                <button type="button" class="duration-pill{% if mt.duration_minutes == 45 %} active{% endif %}" data-duration-pill="45">45 min</button>
-                <button type="button" class="duration-pill{% if mt.duration_minutes == 60 %} active{% endif %}" data-duration-pill="60">60 min</button>
-                <input id="edit_dur_{{ mt.id }}" name="duration_minutes" type="number" required value="{{ mt.duration_minutes }}" min="10" max="240" step="5" class="time-input" style="width: 82px !important;">
-                <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">min</span>
-              </div>
-            </div>
-
-            <div class="grid-2" style="gap: 12px;">
-              <div class="field" style="margin: 0;">
-                <label for="edit_loc_{{ mt.id }}">Location</label>
-                <input id="edit_loc_{{ mt.id }}" name="location_label" type="text" value="{{ mt.location_label }}">
-              </div>
-              <div class="field" style="margin: 0;">
-                <label for="edit_desc_{{ mt.id }}">Description</label>
-                <input id="edit_desc_{{ mt.id }}" name="description" type="text" value="{{ mt.description }}">
-              </div>
-            </div>
-
-            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px;">
-              <a class="btn btn-sm" href="/admin">Cancel</a>
-              <button type="submit" class="btn btn-primary btn-sm">Save Changes</button>
-            </div>
-          </form>
         </div>
         {% else %}
-        <div id="mt-{{ mt.id }}" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--outline-variant); flex-wrap: wrap;">
-          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex: 1; min-width: 240px;">
-            <a class="mono" style="font-size: 13px; font-weight: 600;" href="/{{ mt.slug }}" target="_blank" rel="noopener">/{{ mt.slug }}</a>
-            <button type="button" class="btn btn-sm" data-copy="{{ mt.full_url }}">Copy</button>
-            <div>
-              <span style="font-weight: 600;">{{ mt.title }}</span>
-              {% if !mt.description.is_empty() %}
-              <div style="font-size: 12px; color: var(--on-surface-variant);">{{ mt.description }}</div>
-              {% endif %}
+          {% if !today_bookings.is_empty() %}
+          <div class="agenda-group">
+            <div class="agenda-group-header">
+              <span class="agenda-group-title is-today">{{ today_header }}</span>
+              <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ today_count_label }}</span>
             </div>
-            <span class="badge mono">{{ mt.duration_minutes }} min</span>
-            {% if mt.active %}
-            <span class="badge badge-success">Active</span>
-            {% else %}
-            <span class="badge">Paused</span>
-            {% endif %}
-          </div>
 
-          <div style="display: flex; gap: 6px; align-items: center;">
-            <a class="btn btn-sm" href="/admin?edit_mt={{ mt.id }}#mt-{{ mt.id }}">Edit</a>
-            <form method="post" action="/admin/meeting-types/{{ mt.id }}/toggle" style="margin: 0;">
-              <button type="submit" class="btn btn-sm">{% if mt.active %}Pause{% else %}Enable{% endif %}</button>
-            </form>
-            <form method="post" action="/admin/meeting-types/{{ mt.id }}/delete" style="margin: 0;">
-              <button type="submit" class="btn btn-sm btn-danger">Delete</button>
-            </form>
-          </div>
-        </div>
-        {% endif %}
-      {% endfor %}
-    </section>
+            {% for b in today_bookings %}
+            <article class="agenda-card is-today">
+              <div class="agenda-card-top">
+                <div class="agenda-card-info">
+                  <div class="agenda-meta-row">
+                    <span class="mono agenda-time">{{ b.time_label }}</span>
+                    <span class="badge">{{ b.duration_minutes }} min · {{ b.meeting_title }}</span>
+                    {% if b.is_personal_invite %}
+                    <span class="badge badge-warning">Personal Invite</span>
+                    {% endif %}
+                  </div>
+                  <div class="agenda-guest-row">
+                    <span class="agenda-guest-name">{{ b.guest_name }}</span>
+                    <span class="agenda-guest-email">· {{ b.guest_email }}</span>
+                  </div>
+                </div>
 
-    <!-- Active 1-Time Links -->
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">Active 1-Time Links</h2>
-        <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ burn_links.len() }} links</span>
-      </div>
-
-      {% if burn_links.is_empty() %}
-      <p class="card-subtitle">No 1-time invite links minted yet.</p>
-      {% else %}
-      <table class="data-table desktop-table">
-        <thead>
-          <tr>
-            <th>Link URL</th>
-            <th>For</th>
-            <th>Rule Override</th>
-            <th>Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for link in burn_links %}
-          <tr>
-            <td>
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <span class="mono{% if link.is_burned %} burned-url{% endif %}" style="font-size: 13px;">{{ link.short_url }}</span>
-                {% if !link.is_burned %}
-                <button type="button" class="btn btn-sm" data-copy="{{ link.full_url }}">Copy</button>
-                {% endif %}
+                <div class="agenda-actions">
+                  {% if !b.video_url.is_empty() %}
+                  <a class="btn btn-sm btn-primary" href="{{ b.video_url }}" target="_blank" rel="noopener">Join Call &#8599;</a>
+                  {% endif %}
+                  <a class="btn btn-sm" href="/{{ b.meeting_slug }}?reschedule={{ b.manage_token }}">Reschedule</a>
+                  <form method="post" action="/admin/bookings/{{ b.id }}/cancel" style="margin: 0;">
+                    <button type="submit" class="btn btn-sm btn-danger">Cancel</button>
+                  </form>
+                </div>
               </div>
-            </td>
-            <td>{{ link.guest_name }}</td>
-            <td>
-              {% if link.evening_override %}
-              <span class="badge badge-warning">Evening 18:00–21:00</span>
-              {% else %}
-              <span class="badge">Standard</span>
-              {% endif %}
-            </td>
-            <td>
-              {% if link.is_burned %}
-              <span class="badge badge-success">Burned</span>
-              {% else %}
-              <span class="badge">Waiting</span>
-              {% endif %}
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
 
-      <div class="mobile-list">
-        {% for link in burn_links %}
-        <div class="mobile-item-card">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <strong>{{ link.guest_name }}</strong>
-            <div style="display: flex; gap: 6px;">
-              {% if link.evening_override %}
-              <span class="badge badge-warning">18:00–21:00</span>
+              {% if !b.topic.is_empty() %}
+              <p class="agenda-note">&ldquo;{{ b.topic }}&rdquo;</p>
               {% endif %}
-              {% if link.is_burned %}
-              <span class="badge badge-success">Burned</span>
-              {% else %}
-              <span class="badge">Waiting</span>
-              {% endif %}
+            </article>
+            {% endfor %}
+          </div>
+          {% endif %}
+
+          {% if !upcoming_bookings.is_empty() %}
+          <div class="agenda-group">
+            <div class="agenda-group-header">
+              <span class="agenda-group-title">Upcoming</span>
+              <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ upcoming_count_label }}</span>
             </div>
-          </div>
-          <div class="copy-bar">
-            <span class="mono{% if link.is_burned %} burned-url{% endif %}" style="font-size: 12px;">{{ link.short_url }}</span>
-            {% if !link.is_burned %}
-            <button type="button" class="btn btn-sm" data-copy="{{ link.full_url }}">Copy</button>
-            {% endif %}
-          </div>
-        </div>
-        {% endfor %}
-      </div>
-      {% endif %}
-    </section>
 
-    <!-- Upcoming Scheduled Bookings -->
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">Upcoming Scheduled Bookings</h2>
-        <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ bookings.len() }} upcoming</span>
-      </div>
+            {% for b in upcoming_bookings %}
+            <article class="agenda-card">
+              <div class="agenda-card-top">
+                <div class="agenda-card-info">
+                  <div class="agenda-meta-row">
+                    <span class="mono agenda-time">{{ b.time_label }}</span>
+                    <span class="badge">{{ b.duration_minutes }} min · {{ b.meeting_title }}</span>
+                    {% if b.is_personal_invite %}
+                    <span class="badge badge-warning">Personal Invite</span>
+                    {% endif %}
+                  </div>
+                  <div class="agenda-guest-row">
+                    <span class="agenda-guest-name">{{ b.guest_name }}</span>
+                    <span class="agenda-guest-email">· {{ b.guest_email }}</span>
+                  </div>
+                </div>
 
-      {% if bookings.is_empty() %}
-      <p class="card-subtitle">No upcoming bookings yet. Share <a href="{{ public_booking_url }}" class="mono">{{ public_booking_url }}</a> to get started.</p>
-      {% else %}
-      <table class="data-table desktop-table">
-        <thead>
-          <tr>
-            <th>Guest</th>
-            <th>Date &amp; Time</th>
-            <th>Sync Adapter</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for b in bookings %}
-          <tr>
-            <td>
-              <div style="font-weight: 600;">{{ b.guest_name }}</div>
-              <div class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ b.guest_email }}</div>
-            </td>
-            <td class="mono" style="font-size: 13px;">{{ b.time_label }}</td>
-            <td><span class="badge">{{ b.adapter_label }}</span></td>
-            <td>
-              <div style="display: flex; gap: 6px;">
-                <a class="btn btn-sm" href="/{{ b.meeting_slug }}?reschedule={{ b.manage_token }}">Reschedule</a>
-                <form method="post" action="/admin/bookings/{{ b.id }}/cancel" style="margin: 0;">
-                  <button type="submit" class="btn btn-sm btn-danger">Cancel</button>
+                <div class="agenda-actions">
+                  {% if !b.video_url.is_empty() %}
+                  <a class="btn btn-sm btn-outline-primary" href="{{ b.video_url }}" target="_blank" rel="noopener">Join Call &#8599;</a>
+                  {% endif %}
+                  <a class="btn btn-sm" href="/{{ b.meeting_slug }}?reschedule={{ b.manage_token }}">Reschedule</a>
+                  <form method="post" action="/admin/bookings/{{ b.id }}/cancel" style="margin: 0;">
+                    <button type="submit" class="btn btn-sm btn-danger">Cancel</button>
+                  </form>
+                </div>
+              </div>
+
+              {% if !b.topic.is_empty() %}
+              <p class="agenda-note-plain">Note: {{ b.topic }}</p>
+              {% endif %}
+            </article>
+            {% endfor %}
+          </div>
+          {% endif %}
+        {% endif %}
+      </section>
+
+      <!-- Right Column: Share Your Links -->
+      <aside class="bookings-right-col" aria-label="Share your links">
+        <!-- Card 1: Booking Links -->
+        <section class="card" style="margin-bottom: 0; padding: 20px;" aria-label="Booking links">
+          <div class="card-header" style="margin-bottom: 12px;">
+            <div>
+              <h2 class="card-title" style="font-size: 16px;">Booking Links</h2>
+              <p class="card-subtitle">Reusable public pages anyone can book.</p>
+            </div>
+            <a class="btn btn-sm" href="/admin?new_mt=1#mt-new">+ New</a>
+          </div>
+
+          {% if show_new_mt %}
+          <div id="mt-new" class="inline-edit-panel" style="margin-top: 0;">
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+              <strong style="font-family: var(--font-display); font-size: 14px;">New Booking Link</strong>
+              <a class="btn btn-xs btn-ghost" href="/admin">Cancel</a>
+            </div>
+            <form method="post" action="/admin/meeting-types">
+              <div class="grid-2" style="gap: 10px;">
+                <div class="field" style="margin: 0;">
+                  <label for="new_slug">URL Path</label>
+                  <div class="slug-input-group">
+                    <span class="slug-prefix">/</span>
+                    <input id="new_slug" name="slug" type="text" required placeholder="15m">
+                  </div>
+                </div>
+                <div class="field" style="margin: 0;">
+                  <label for="new_title">Title</label>
+                  <input id="new_title" name="title" type="text" required placeholder="Quick Intro">
+                </div>
+              </div>
+
+              <div class="field" style="margin-top: 10px;">
+                <label for="new_duration">Duration</label>
+                <div class="duration-pills">
+                  <button type="button" class="duration-pill active" data-duration-pill="15">15 min</button>
+                  <button type="button" class="duration-pill" data-duration-pill="30">30 min</button>
+                  <button type="button" class="duration-pill" data-duration-pill="45">45 min</button>
+                  <button type="button" class="duration-pill" data-duration-pill="60">60 min</button>
+                  <input id="new_duration" name="duration_minutes" type="number" required value="15" min="10" max="240" step="5" class="time-input" style="width: 74px !important;">
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="new_loc">Meeting Location</label>
+                <input id="new_loc" name="location_label" type="text" value="Google Meet / Auto-Jitsi">
+              </div>
+
+              <div class="field" style="margin-bottom: 12px;">
+                <label for="new_desc">Short Description (optional)</label>
+                <input id="new_desc" name="description" type="text" placeholder="Shown on your public booking page">
+              </div>
+
+              <div style="display: flex; justify-content: flex-end; gap: 8px;">
+                <a class="btn btn-sm" href="/admin">Cancel</a>
+                <button type="submit" class="btn btn-primary btn-sm">Save Link</button>
+              </div>
+            </form>
+          </div>
+          {% endif %}
+
+          <div class="divided-list">
+            {% for mt in all_meeting_types %}
+              {% if mt.id == editing_id %}
+              <div id="mt-{{ mt.id }}" class="inline-edit-panel" style="margin: 0; border-radius: 0; border-left: none; border-right: none;">
+                <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+                  <strong style="font-family: var(--font-display); font-size: 14px;">Edit <span class="mono" style="color: var(--primary);">/{{ mt.slug }}</span></strong>
+                  <a class="btn btn-xs btn-ghost" href="/admin">Cancel</a>
+                </div>
+                <form method="post" action="/admin/meeting-types">
+                  <input type="hidden" name="id" value="{{ mt.id }}">
+                  <div class="grid-2" style="gap: 10px;">
+                    <div class="field" style="margin: 0;">
+                      <label for="edit_slug_{{ mt.id }}">URL Path</label>
+                      <div class="slug-input-group">
+                        <span class="slug-prefix">/</span>
+                        <input id="edit_slug_{{ mt.id }}" name="slug" type="text" required value="{{ mt.slug }}">
+                      </div>
+                    </div>
+                    <div class="field" style="margin: 0;">
+                      <label for="edit_title_{{ mt.id }}">Title</label>
+                      <input id="edit_title_{{ mt.id }}" name="title" type="text" required value="{{ mt.title }}">
+                    </div>
+                  </div>
+
+                  <div class="field" style="margin-top: 10px;">
+                    <label for="edit_dur_{{ mt.id }}">Duration</label>
+                    <div class="duration-pills">
+                      <button type="button" class="duration-pill{% if mt.duration_minutes == 15 %} active{% endif %}" data-duration-pill="15">15 min</button>
+                      <button type="button" class="duration-pill{% if mt.duration_minutes == 30 %} active{% endif %}" data-duration-pill="30">30 min</button>
+                      <button type="button" class="duration-pill{% if mt.duration_minutes == 45 %} active{% endif %}" data-duration-pill="45">45 min</button>
+                      <button type="button" class="duration-pill{% if mt.duration_minutes == 60 %} active{% endif %}" data-duration-pill="60">60 min</button>
+                      <input id="edit_dur_{{ mt.id }}" name="duration_minutes" type="number" required value="{{ mt.duration_minutes }}" min="10" max="240" step="5" class="time-input" style="width: 74px !important;">
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <label for="edit_loc_{{ mt.id }}">Meeting Location</label>
+                    <input id="edit_loc_{{ mt.id }}" name="location_label" type="text" value="{{ mt.location_label }}">
+                  </div>
+
+                  <div class="field" style="margin-bottom: 12px;">
+                    <label for="edit_desc_{{ mt.id }}">Short Description</label>
+                    <input id="edit_desc_{{ mt.id }}" name="description" type="text" value="{{ mt.description }}">
+                  </div>
+
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+                    <div style="display: flex; gap: 6px;">
+                      <button type="submit" formaction="/admin/meeting-types/{{ mt.id }}/toggle" class="btn btn-xs">{% if mt.active %}Pause{% else %}Enable{% endif %}</button>
+                      <button type="submit" formaction="/admin/meeting-types/{{ mt.id }}/delete" class="btn btn-xs btn-danger">Delete</button>
+                    </div>
+                    <div style="display: flex; gap: 6px;">
+                      <a class="btn btn-sm" href="/admin">Cancel</a>
+                      <button type="submit" class="btn btn-primary btn-sm">Save Changes</button>
+                    </div>
+                  </div>
                 </form>
               </div>
-            </td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+              {% else %}
+              <div id="mt-{{ mt.id }}" class="divided-row">
+                <div style="min-width: 0;">
+                  <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                    <a href="/{{ mt.slug }}" target="_blank" rel="noopener" style="font-family: var(--font-display); font-weight: 700; font-size: 14px; color: var(--on-bg);">{{ mt.title }}</a>
+                    {% if !mt.active %}
+                    <span class="badge" style="font-size: 11px;">Paused</span>
+                    {% endif %}
+                  </div>
+                  <div class="mono" style="font-size: 12px; color: var(--on-surface-variant);">/{{ mt.slug }} · {{ mt.duration_minutes }} min · {{ mt.location_label }}</div>
+                </div>
+                <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+                  <button type="button" class="btn btn-xs" data-copy="{{ mt.full_url }}">Copy Link</button>
+                  <a class="btn btn-xs btn-muted" href="/admin?edit_mt={{ mt.id }}#mt-{{ mt.id }}">Edit</a>
+                </div>
+              </div>
+              {% endif %}
+            {% endfor %}
+          </div>
+        </section>
 
-      <div class="mobile-list">
-        {% for b in bookings %}
-        <div class="mobile-item-card">
-          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 6px;">
-            <div>
-              <div style="font-weight: 600;">{{ b.guest_name }}</div>
-              <div class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ b.guest_email }}</div>
+        <!-- Card 2: Single-Use Personal Invite -->
+        <section class="card" style="margin-bottom: 0; padding: 20px;" aria-label="Single-use personal invite">
+          <div style="margin-bottom: 12px;">
+            <h2 class="card-title" style="font-size: 16px;">Single-Use Personal Invite</h2>
+            <p class="card-subtitle">Create a private link for one guest that closes automatically once booked.</p>
+          </div>
+
+          <form method="post" action="/admin/links" style="display: flex; flex-direction: column; gap: 10px;">
+            <div class="grid-2" style="gap: 10px;">
+              <div class="field" style="margin: 0;">
+                <label for="guest_name">Guest Name</label>
+                <input id="guest_name" name="guest_name" type="text" required placeholder="Emma Clarke">
+              </div>
+              <div class="field" style="margin: 0;">
+                <label for="meeting_slug">Meeting Type</label>
+                <select id="meeting_slug" name="meeting_slug">
+                  {% for mt in meeting_types %}
+                  <option value="{{ mt.slug }}">{{ mt.duration_minutes }} min · {{ mt.title }}</option>
+                  {% endfor %}
+                </select>
+              </div>
             </div>
-            <span class="badge">{{ b.adapter_label }}</span>
+
+            <label class="evening-toggle-box">
+              <span>Allow evening hours (18:00–21:00)</span>
+              <input type="checkbox" name="evening_override" value="1">
+            </label>
+
+            <button type="submit" class="btn btn-primary btn-full">Create &amp; Copy Link</button>
+          </form>
+
+          {% if !burn_links.is_empty() %}
+          <div class="divided-list" style="margin-top: 12px;">
+            {% for link in burn_links %}
+            <div class="divided-row" style="padding: 9px 12px;">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;">
+                <span style="font-weight: 500; font-size: 13px;">{{ link.guest_name }}</span>
+                {% if link.is_booked %}
+                <span class="badge badge-success" style="font-size: 11px;">{{ link.booked_label }}</span>
+                {% else %}
+                <span class="badge badge-warning" style="font-size: 11px;">Waiting</span>
+                {% if link.evening_override %}
+                <span class="mono" style="font-size: 11px; color: var(--on-surface-variant);">18:00–21:00</span>
+                {% endif %}
+                {% endif %}
+              </div>
+              {% if link.is_booked %}
+              <span style="font-size: 12px; color: var(--on-surface-variant);">Closed</span>
+              {% else %}
+              <button type="button" class="btn btn-xs" data-copy="{{ link.full_url }}">Copy</button>
+              {% endif %}
+            </div>
+            {% endfor %}
           </div>
-          <div class="mono" style="font-size: 12px; margin-bottom: 10px;">{{ b.time_label }}</div>
-          <div class="grid-2" style="gap: 8px; grid-template-columns: 1fr 1fr;">
-            <a class="btn btn-sm btn-full" href="/{{ b.meeting_slug }}?reschedule={{ b.manage_token }}">Reschedule</a>
-            <form method="post" action="/admin/bookings/{{ b.id }}/cancel" style="margin: 0;">
-              <button type="submit" class="btn btn-sm btn-danger btn-full">Cancel</button>
-            </form>
-          </div>
-        </div>
-        {% endfor %}
-      </div>
-      {% endif %}
-    </section>
+          {% endif %}
+        </section>
+      </aside>
+    </div>
   </main>
 
   <footer class="footer">
-    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
-    <span>Rust + SQLite</span>
+    <span>Powered by RustCal</span>
+    <a class="footer-link" href="https://github.com/apoltar/rust-cal" target="_blank" rel="noopener noreferrer">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+      <span>GitHub</span>
+    </a>
   </footer>
   <script src="/static/{{ asset_v }}/app.js" defer></script>
 </body>

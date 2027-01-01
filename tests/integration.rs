@@ -714,3 +714,363 @@ END:VCALENDAR\r\n";
     assert!(intervals.contains(&feb_26));
     assert!(!intervals.iter().any(|(s, _)| *s == mar_26_start));
 }
+
+#[test]
+fn calendars_option_c_preferences_timezone_and_focus_overrides() {
+    let mut db = Database::open_in_memory().expect("db");
+
+    // 1. Update host timezone together with weekly availability
+    let rules = db.list_availability_rules().expect("rules");
+    db.update_availability_and_tz(&rules, 15, 6, Some("Europe/Belgrade"))
+        .expect("update availability and tz");
+    let s = db.get_settings().expect("settings");
+    assert_eq!(s.host_timezone, "Europe/Belgrade");
+    assert_eq!(s.buffer_minutes, 15);
+    assert_eq!(s.daily_cap, 6);
+
+    // 2. Video preference overrides (Auto Google Meet <-> Jitsi <-> Static URL)
+    db.update_video_preference("jitsi", "").expect("jitsi override");
+    let s = db.get_settings().unwrap();
+    assert!(!s.google_auto_meet);
+    assert_eq!(s.simple_video_mode, "jitsi");
+
+    db.update_video_preference("static", "https://zoom.us/j/123456")
+        .expect("static override");
+    let s = db.get_settings().unwrap();
+    assert!(!s.google_auto_meet);
+    assert_eq!(s.simple_video_mode, "static");
+    assert_eq!(s.static_video_url, "https://zoom.us/j/123456");
+
+    db.update_video_preference("google_meet", "")
+        .expect("back to google meet");
+    assert!(db.get_settings().unwrap().google_auto_meet);
+
+    // 3. Date Overrides (focus busy blocks) CRUD
+    let start = Utc.with_ymd_and_hms(2027, 5, 10, 11, 0, 0).unwrap();
+    let end = Utc.with_ymd_and_hms(2027, 5, 10, 15, 0, 0).unwrap();
+    let block = db
+        .add_busy_block("focus", "Flight to Belgrade", start, end)
+        .expect("add focus override");
+    let list = db
+        .list_focus_blocks(Utc.with_ymd_and_hms(2027, 5, 1, 0, 0, 0).unwrap())
+        .expect("list focus blocks");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, block.id);
+    assert_eq!(list[0].title, "Flight to Belgrade");
+
+    db.delete_focus_block(block.id).expect("delete focus block");
+    let after = db
+        .list_focus_blocks(Utc.with_ymd_and_hms(2027, 5, 1, 0, 0, 0).unwrap())
+        .expect("list after delete");
+    assert!(after.is_empty());
+}
+
+#[test]
+fn appearance_themes_colors_logo_validation_and_reset() {
+    let db = Database::open_in_memory().expect("db");
+
+    // Defaults
+    let initial = db.get_settings().expect("settings");
+    assert_eq!(initial.layout_theme, "editorial");
+    assert_eq!(initial.accent_color, "#903F00");
+    assert_eq!(initial.surface_tone, "warm");
+    assert_eq!(initial.corner_style, "rounded");
+    assert!(!initial.hide_powered_by);
+    assert!(initial.monogram_fallback);
+
+    // Valid SVG base64 logo + Minimal Centered theme + custom color
+    let valid_svg_uri = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg==";
+    db.update_appearance(
+        "centered",
+        "Alexey Studio",
+        "#0f766e",
+        "slate",
+        "pill",
+        true,
+        true,
+        valid_svg_uri,
+        "studio-mark.svg · 0.1 KB",
+        false,
+    )
+    .expect("save appearance");
+
+    let saved = db.get_settings().expect("saved settings");
+    assert_eq!(saved.layout_theme, "centered");
+    assert_eq!(saved.brand_name, "Alexey Studio");
+    assert_eq!(saved.accent_color, "#0F766E");
+    assert_eq!(saved.surface_tone, "slate");
+    assert_eq!(saved.corner_style, "pill");
+    assert!(saved.hide_powered_by);
+    assert_eq!(saved.logo_data_uri, valid_svg_uri);
+    assert_eq!(
+        rustcal::db::compute_monogram(&saved.brand_name, &saved.host_name),
+        "AS"
+    );
+
+    // Generated CSS theme block includes custom hex and pill radii
+    let css = rustcal::web::build_guest_theme_css(&saved);
+    assert!(css.contains("--primary:#0F766E;"));
+    assert!(css.contains("--btn-radius:9999px;"));
+
+    // Updating without a new logo preserves existing logo
+    db.update_appearance(
+        "sidebar",
+        "Alexey Studio",
+        "#3730A3",
+        "carbon",
+        "sharp",
+        false,
+        true,
+        "",
+        "",
+        false,
+    )
+    .expect("switch to sidebar preserving logo");
+    let sidebar = db.get_settings().unwrap();
+    assert_eq!(sidebar.layout_theme, "sidebar");
+    assert_eq!(sidebar.logo_data_uri, valid_svg_uri);
+    assert_eq!(sidebar.surface_tone, "carbon");
+
+    // Rejects malicious / invalid data URIs (XSS / HTML / javascript)
+    assert!(rustcal::db::validate_logo_data_uri("javascript:alert(1)").is_err());
+    assert!(rustcal::db::validate_logo_data_uri("data:text/html;base64,PHNjcmlwdD4=").is_err());
+    assert!(rustcal::db::validate_logo_data_uri("data:image/svg+xml,<svg onload=alert(1)>").is_err());
+
+    // Reset restores Editorial Split defaults and clears logo
+    db.reset_appearance().expect("reset appearance");
+    let reset = db.get_settings().unwrap();
+    assert_eq!(reset.layout_theme, "editorial");
+    assert_eq!(reset.accent_color, "#903F00");
+    assert!(reset.logo_data_uri.is_empty());
+}
+
+#[test]
+fn multi_calendar_five_limit_conflict_blocking_toggle_and_write_target() {
+    let mut db = Database::open_in_memory().expect("db");
+
+    // Add 2 Google OAuth accounts + 3 iCal feeds = 5 total
+    let g1 = db
+        .add_or_update_google_source("Personal Google", "alex@gmail.com", "primary", "tok-g1")
+        .expect("g1");
+    assert!(g1.is_write_target);
+
+    let g2 = db
+        .add_or_update_google_source("Work Google", "alex@company.dev", "primary", "tok-g2")
+        .expect("g2");
+    assert!(!g2.is_write_target);
+
+    let ic1 = db
+        .add_ics_source("Apple iCloud", "https://p42-caldav.icloud.com/published/2/personal.ics")
+        .expect("ic1");
+    let ic2 = db
+        .add_ics_source("Outlook 365", "https://outlook.office365.com/owa/calendar/work.ics")
+        .expect("ic2");
+    let ic3 = db
+        .add_ics_source("Proton", "https://calendar.proton.me/api/calendar/v1/url/family.ics")
+        .expect("ic3");
+    assert_eq!(db.list_calendar_sources().unwrap().len(), 5);
+
+    // 6th calendar (Google or ICS) must be rejected
+    assert!(db
+        .add_or_update_google_source("Extra", "extra@gmail.com", "primary", "tok-g3")
+        .is_err());
+    assert!(db
+        .add_ics_source("Extra ICS", "https://calendar.example.org/extra.ics")
+        .is_err());
+
+    // Private / non-HTTPS ICS URLs must be rejected
+    assert!(db
+        .add_ics_source("Bad HTTP", "http://calendar.example.org/feed.ics")
+        .is_err());
+    assert!(db
+        .add_ics_source("SSRF", "https://127.0.0.1/feed.ics")
+        .is_err());
+
+    // Dynamic OutboundClient allowlist permits all 3 connected .ics hosts and denies unlisted
+    let settings = db.get_settings().unwrap();
+    let client = OutboundClient::new();
+    assert!(client
+        .check_url_allowed(
+            "https://p42-caldav.icloud.com/published/2/personal.ics",
+            &settings,
+            None,
+            "ics_busy_sync"
+        )
+        .is_ok());
+    assert!(client
+        .check_url_allowed(
+            "https://outlook.office365.com/owa/calendar/work.ics",
+            &settings,
+            None,
+            "ics_busy_sync"
+        )
+        .is_ok());
+    assert!(client
+        .check_url_allowed(
+            "https://calendar.proton.me/api/calendar/v1/url/family.ics",
+            &settings,
+            None,
+            "ics_busy_sync"
+        )
+        .is_ok());
+    assert!(client
+        .check_url_allowed("https://evil.example.org/feed.ics", &settings, None, "ics_busy_sync")
+        .is_err());
+
+    // Populate distinct busy intervals across G1, G2, and iCloud (ic1) on 2027-01-14 (Thu, Europe/Berlin UTC+1)
+    db.replace_calendar_source_cache(
+        g1.id,
+        &[(
+            Utc.with_ymd_and_hms(2027, 1, 14, 9, 0, 0).unwrap(),  // 10:00-11:00 Berlin
+            Utc.with_ymd_and_hms(2027, 1, 14, 10, 0, 0).unwrap(),
+        )],
+    )
+    .unwrap();
+    db.replace_calendar_source_cache(
+        g2.id,
+        &[(
+            Utc.with_ymd_and_hms(2027, 1, 14, 11, 0, 0).unwrap(), // 12:00-13:00 Berlin
+            Utc.with_ymd_and_hms(2027, 1, 14, 12, 0, 0).unwrap(),
+        )],
+    )
+    .unwrap();
+    db.replace_calendar_source_cache(
+        ic1.id,
+        &[(
+            Utc.with_ymd_and_hms(2027, 1, 14, 14, 0, 0).unwrap(), // 15:00-16:00 Berlin
+            Utc.with_ymd_and_hms(2027, 1, 14, 15, 0, 0).unwrap(),
+        )],
+    )
+    .unwrap();
+    let _ = (ic2.id, ic3.id);
+
+    let now = Utc.with_ymd_and_hms(2027, 1, 10, 12, 0, 0).unwrap();
+    let blocks = db
+        .list_busy_blocks_in_range(now, now + Duration::days(10))
+        .unwrap();
+    assert_eq!(blocks.len(), 3);
+
+    // Pausing conflict check on ic1 immediately drops its busy block from conflict results
+    let ic1_enabled = db.toggle_calendar_source(ic1.id).unwrap();
+    assert!(!ic1_enabled);
+    let blocks_after_pause = db
+        .list_busy_blocks_in_range(now, now + Duration::days(10))
+        .unwrap();
+    assert_eq!(blocks_after_pause.len(), 2);
+
+    // Switching primary write target from G1 -> G2
+    db.set_write_target_calendar(g2.id).unwrap();
+    let wt = db.get_write_target_google_source().unwrap().unwrap();
+    assert_eq!(wt.id, g2.id);
+    assert_eq!(db.get_settings().unwrap().google_account_email, "alex@company.dev");
+
+    // Deleting G2 removes its busy blocks and promotes G1 back as write target
+    db.delete_calendar_source(g2.id).unwrap();
+    let promoted = db.get_write_target_google_source().unwrap().unwrap();
+    assert_eq!(promoted.id, g1.id);
+    let blocks_after_del = db
+        .list_busy_blocks_in_range(now, now + Duration::days(10))
+        .unwrap();
+    assert_eq!(blocks_after_del.len(), 1);
+}
+
+#[test]
+fn appearance_v2_secondary_harmony_and_background_patterns() {
+    let db = Database::open_in_memory().expect("db");
+
+    // 1. Dark Navy primary with secondary_auto = true must NOT emit warm peach #FFF1EB
+    db.update_appearance_v2(rustcal::db::AppearanceV2Update {
+        layout_theme: "sidebar",
+        brand_name: "Carter Studio",
+        accent_color: "#0C0141",
+        secondary_color: "#FFF1EB",
+        secondary_auto: true,
+        bg_pattern: "dots",
+        bg_opacity: 18,
+        surface_tone: "crisp",
+        corner_style: "rounded",
+        hide_powered_by: false,
+        monogram_fallback: true,
+        logo_data_uri: "",
+        logo_filename: "",
+        clear_logo: false,
+        bg_image_data_uri: "",
+        bg_image_filename: "",
+        clear_bg_image: false,
+    })
+    .expect("save appearance v2 auto");
+
+    let s_auto = db.get_settings().unwrap();
+    let css_auto = rustcal::web::build_guest_theme_css(&s_auto);
+    assert!(css_auto.contains("--primary:#0C0141;"));
+    assert!(
+        !css_auto.contains("--surface-low:#FFF1EB;"),
+        "Auto secondary color should harmonize cool tint instead of warm peach: {css_auto}"
+    );
+    assert!(css_auto.contains("radial-gradient("));
+    assert!(css_auto.contains("--input-bg:rgba("));
+
+    // 2. Manual secondary color + custom wallpaper upload
+    let valid_bg = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    db.update_appearance_v2(rustcal::db::AppearanceV2Update {
+        layout_theme: "centered",
+        brand_name: "Carter Studio",
+        accent_color: "#3730A3",
+        secondary_color: "#EEF2FF",
+        secondary_auto: false,
+        bg_pattern: "custom",
+        bg_opacity: 25,
+        surface_tone: "crisp",
+        corner_style: "pill",
+        hide_powered_by: true,
+        monogram_fallback: true,
+        logo_data_uri: "",
+        logo_filename: "",
+        clear_logo: false,
+        bg_image_data_uri: valid_bg,
+        bg_image_filename: "mesh.png · 0.1 KB",
+        clear_bg_image: false,
+    })
+    .expect("save appearance v2 custom wallpaper");
+
+    let s_custom = db.get_settings().unwrap();
+    assert!(!s_custom.secondary_auto);
+    assert_eq!(s_custom.secondary_color, "#EEF2FF");
+    assert_eq!(s_custom.bg_pattern, "custom");
+    assert_eq!(s_custom.bg_opacity, 25);
+    assert_eq!(s_custom.bg_image_data_uri, valid_bg);
+    let css_custom = rustcal::web::build_guest_theme_css(&s_custom);
+    assert!(css_custom.contains("--surface-low:#EEF2FF;"));
+    assert!(css_custom.contains(valid_bg));
+
+    // 3. Rejects invalid wallpaper URI
+    assert!(db
+        .update_appearance_v2(rustcal::db::AppearanceV2Update {
+            layout_theme: "editorial",
+            brand_name: "",
+            accent_color: "#903F00",
+            secondary_color: "#FFF1EB",
+            secondary_auto: true,
+            bg_pattern: "custom",
+            bg_opacity: 15,
+            surface_tone: "warm",
+            corner_style: "rounded",
+            hide_powered_by: false,
+            monogram_fallback: true,
+            logo_data_uri: "",
+            logo_filename: "",
+            clear_logo: false,
+            bg_image_data_uri: "javascript:alert(1)",
+            bg_image_filename: "evil.js",
+            clear_bg_image: false,
+        })
+        .is_err());
+
+    // 4. Reset restores defaults
+    db.reset_appearance().unwrap();
+    let reset = db.get_settings().unwrap();
+    assert!(reset.secondary_auto);
+    assert_eq!(reset.bg_pattern, "none");
+    assert_eq!(reset.bg_opacity, 15);
+    assert!(reset.bg_image_data_uri.is_empty());
+}

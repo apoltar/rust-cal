@@ -6,6 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub const MAX_CALENDAR_SOURCES: usize = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub initialized: bool,
@@ -33,6 +35,59 @@ pub struct Settings {
     pub google_auto_meet: bool,
     pub buffer_minutes: i64,
     pub daily_cap: i64,
+    pub layout_theme: String,
+    pub brand_name: String,
+    pub accent_color: String,
+    pub secondary_color: String,
+    pub secondary_auto: bool,
+    pub bg_pattern: String,
+    pub bg_opacity: i64,
+    pub bg_image_data_uri: String,
+    pub bg_image_filename: String,
+    pub surface_tone: String,
+    pub corner_style: String,
+    pub hide_powered_by: bool,
+    pub monogram_fallback: bool,
+    pub logo_data_uri: String,
+    pub logo_filename: String,
+    pub allowed_ics_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarSource {
+    pub id: i64,
+    pub kind: String, // "google_oauth" | "ics"
+    pub label: String,
+    pub account_email: String,
+    pub google_calendar_id: String,
+    pub google_refresh_token: String,
+    pub ics_url: String,
+    pub check_conflicts: bool,
+    pub is_write_target: bool,
+    pub cached_count: i64,
+    pub last_error: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppearanceV2Update<'a> {
+    pub layout_theme: &'a str,
+    pub brand_name: &'a str,
+    pub accent_color: &'a str,
+    pub secondary_color: &'a str,
+    pub secondary_auto: bool,
+    pub bg_pattern: &'a str,
+    pub bg_opacity: i64,
+    pub surface_tone: &'a str,
+    pub corner_style: &'a str,
+    pub hide_powered_by: bool,
+    pub monogram_fallback: bool,
+    pub logo_data_uri: &'a str,
+    pub logo_filename: &'a str,
+    pub clear_logo: bool,
+    pub bg_image_data_uri: &'a str,
+    pub bg_image_filename: &'a str,
+    pub clear_bg_image: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,7 +242,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 initialized INTEGER NOT NULL DEFAULT 0,
-                host_name TEXT NOT NULL DEFAULT 'Alexey',
+                host_name TEXT NOT NULL DEFAULT 'Alex Carter',
                 host_email TEXT NOT NULL DEFAULT '',
                 host_timezone TEXT NOT NULL DEFAULT 'Europe/Berlin',
                 public_base_url TEXT NOT NULL DEFAULT 'http://127.0.0.1:3000',
@@ -210,7 +265,37 @@ impl Database {
                 google_write_sync INTEGER NOT NULL DEFAULT 1,
                 google_auto_meet INTEGER NOT NULL DEFAULT 1,
                 buffer_minutes INTEGER NOT NULL DEFAULT 10,
-                daily_cap INTEGER NOT NULL DEFAULT 4
+                daily_cap INTEGER NOT NULL DEFAULT 4,
+                layout_theme TEXT NOT NULL DEFAULT 'editorial',
+                brand_name TEXT NOT NULL DEFAULT '',
+                accent_color TEXT NOT NULL DEFAULT '#903F00',
+                secondary_color TEXT NOT NULL DEFAULT '#FFF1EB',
+                secondary_auto INTEGER NOT NULL DEFAULT 1,
+                bg_pattern TEXT NOT NULL DEFAULT 'none',
+                bg_opacity INTEGER NOT NULL DEFAULT 15,
+                bg_image_data_uri TEXT NOT NULL DEFAULT '',
+                bg_image_filename TEXT NOT NULL DEFAULT '',
+                surface_tone TEXT NOT NULL DEFAULT 'warm',
+                corner_style TEXT NOT NULL DEFAULT 'rounded',
+                hide_powered_by INTEGER NOT NULL DEFAULT 0,
+                monogram_fallback INTEGER NOT NULL DEFAULT 1,
+                logo_data_uri TEXT NOT NULL DEFAULT '',
+                logo_filename TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS calendar_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                label TEXT NOT NULL,
+                account_email TEXT NOT NULL DEFAULT '',
+                google_calendar_id TEXT NOT NULL DEFAULT 'primary',
+                google_refresh_token TEXT NOT NULL DEFAULT '',
+                ics_url TEXT NOT NULL DEFAULT '',
+                check_conflicts INTEGER NOT NULL DEFAULT 1,
+                is_write_target INTEGER NOT NULL DEFAULT 0,
+                cached_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS meeting_types (
@@ -297,6 +382,94 @@ impl Database {
         self.conn
             .execute("INSERT OR IGNORE INTO settings (id) VALUES (1)", [])?;
 
+        // Idempotent migrations for existing databases created before Appearance v1/v2 support
+        for ddl in [
+            "ALTER TABLE settings ADD COLUMN layout_theme TEXT NOT NULL DEFAULT 'editorial'",
+            "ALTER TABLE settings ADD COLUMN brand_name TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN accent_color TEXT NOT NULL DEFAULT '#903F00'",
+            "ALTER TABLE settings ADD COLUMN secondary_color TEXT NOT NULL DEFAULT '#FFF1EB'",
+            "ALTER TABLE settings ADD COLUMN secondary_auto INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE settings ADD COLUMN bg_pattern TEXT NOT NULL DEFAULT 'none'",
+            "ALTER TABLE settings ADD COLUMN bg_opacity INTEGER NOT NULL DEFAULT 15",
+            "ALTER TABLE settings ADD COLUMN bg_image_data_uri TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN bg_image_filename TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN surface_tone TEXT NOT NULL DEFAULT 'warm'",
+            "ALTER TABLE settings ADD COLUMN corner_style TEXT NOT NULL DEFAULT 'rounded'",
+            "ALTER TABLE settings ADD COLUMN hide_powered_by INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE settings ADD COLUMN monogram_fallback INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE settings ADD COLUMN logo_data_uri TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN logo_filename TEXT NOT NULL DEFAULT ''",
+        ] {
+            let _ = self.conn.execute(ddl, []);
+        }
+
+        // Seamless migration from single-calendar settings to multi-calendar calendar_sources
+        let cal_src_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM calendar_sources", [], |r| r.get(0))?;
+        if cal_src_count == 0 {
+            let legacy: Option<(String, String, String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT google_refresh_token, google_account_email, google_calendar_id, ics_busy_url
+                     FROM settings WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((g_tok, g_email, g_cal_id, ics_url)) = legacy {
+                let now = Utc::now().to_rfc3339();
+                if !g_tok.trim().is_empty() {
+                    let cal_id = if g_cal_id.trim().is_empty() {
+                        "primary"
+                    } else {
+                        g_cal_id.trim()
+                    };
+                    let g_cached: i64 = self
+                        .conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM busy_blocks WHERE source = 'google_cache'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    self.conn.execute(
+                        "INSERT INTO calendar_sources
+                         (kind, label, account_email, google_calendar_id, google_refresh_token, ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at)
+                         VALUES ('google_oauth', 'Personal Google', ?1, ?2, ?3, '', 1, 1, ?4, '', ?5)",
+                        params![g_email.trim(), cal_id, g_tok.trim(), g_cached, now],
+                    )?;
+                    let new_id = self.conn.last_insert_rowid();
+                    let _ = self.conn.execute(
+                        "UPDATE busy_blocks SET source = ?1 WHERE source = 'google_cache'",
+                        params![format!("cal:{new_id}")],
+                    );
+                }
+                if !ics_url.trim().is_empty() {
+                    let ics_cached: i64 = self
+                        .conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM busy_blocks WHERE source = 'ics_cache'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let lbl = derive_ics_label(&ics_url);
+                    self.conn.execute(
+                        "INSERT INTO calendar_sources
+                         (kind, label, account_email, google_calendar_id, google_refresh_token, ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at)
+                         VALUES ('ics', ?1, '', '', '', ?2, 1, 0, ?3, '', ?4)",
+                        params![lbl, ics_url.trim(), ics_cached, now],
+                    )?;
+                    let new_id = self.conn.last_insert_rowid();
+                    let _ = self.conn.execute(
+                        "UPDATE busy_blocks SET source = ?1 WHERE source = 'ics_cache'",
+                        params![format!("cal:{new_id}")],
+                    );
+                }
+            }
+        }
+
         let meeting_count: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM meeting_types", [], |r| r.get(0))?;
@@ -306,9 +479,9 @@ impl Database {
                  VALUES (?1, ?2, ?3, ?4, ?5, 1)",
                 params![
                     "30m",
-                    "Architecture & AI Sync",
+                    "Product & Architecture Chat",
                     30_i64,
-                    "Focused 30-minute technical sync on local inference pipelines, Rust service boundaries, and SQLite-backed scheduling.",
+                    "Focused 30-minute product and architecture session.",
                     "Google Meet / Auto-Jitsi"
                 ],
             )?;
@@ -413,14 +586,18 @@ impl Database {
     }
 
     pub fn get_settings(&self) -> rusqlite::Result<Settings> {
-        self.conn.query_row(
+        let mut settings = self.conn.query_row(
             "SELECT initialized, host_name, host_email, host_timezone, public_base_url,
                     admin_password_hash, calendar_mode, ics_busy_url, simple_video_mode,
                     static_video_url, resend_api_key, smtp_url, smtp_from,
                     telegram_bot_token, telegram_chat_id, telegram_enabled,
                     google_client_id, google_client_secret, google_refresh_token,
                     google_account_email, google_calendar_id, google_write_sync,
-                    google_auto_meet, buffer_minutes, daily_cap
+                    google_auto_meet, buffer_minutes, daily_cap,
+                    layout_theme, brand_name, accent_color, surface_tone, corner_style,
+                    hide_powered_by, monogram_fallback, logo_data_uri, logo_filename,
+                    secondary_color, secondary_auto, bg_pattern, bg_opacity,
+                    bg_image_data_uri, bg_image_filename
              FROM settings WHERE id = 1",
             [],
             |r| {
@@ -450,9 +627,245 @@ impl Database {
                     google_auto_meet: r.get::<_, i64>(22)? != 0,
                     buffer_minutes: r.get(23)?,
                     daily_cap: r.get(24)?,
+                    layout_theme: r.get(25)?,
+                    brand_name: r.get(26)?,
+                    accent_color: r.get(27)?,
+                    surface_tone: r.get(28)?,
+                    corner_style: r.get(29)?,
+                    hide_powered_by: r.get::<_, i64>(30)? != 0,
+                    monogram_fallback: r.get::<_, i64>(31)? != 0,
+                    logo_data_uri: r.get(32)?,
+                    logo_filename: r.get(33)?,
+                    secondary_color: r.get(34)?,
+                    secondary_auto: r.get::<_, i64>(35)? != 0,
+                    bg_pattern: r.get(36)?,
+                    bg_opacity: r.get(37)?,
+                    bg_image_data_uri: r.get(38)?,
+                    bg_image_filename: r.get(39)?,
+                    allowed_ics_urls: Vec::new(),
                 })
             },
-        )
+        )?;
+
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT ics_url FROM calendar_sources WHERE kind = 'ics' AND ics_url != ''")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for url in rows.flatten() {
+                    if !url.trim().is_empty() && !settings.allowed_ics_urls.contains(&url) {
+                        settings.allowed_ics_urls.push(url);
+                    }
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    pub fn update_appearance_v2(&self, upd: AppearanceV2Update<'_>) -> Result<(), String> {
+        self.update_appearance(
+            upd.layout_theme,
+            upd.brand_name,
+            upd.accent_color,
+            upd.surface_tone,
+            upd.corner_style,
+            upd.hide_powered_by,
+            upd.monogram_fallback,
+            upd.logo_data_uri,
+            upd.logo_filename,
+            upd.clear_logo,
+        )?;
+
+        let secondary = sanitize_hex_color_or(upd.secondary_color, "#FFF1EB");
+        let opacity = upd.bg_opacity.clamp(0, 40);
+        let mut pattern = match upd.bg_pattern.trim() {
+            "dots" => "dots",
+            "grid" => "grid",
+            "topo" => "topo",
+            "mesh" => "mesh",
+            "custom" => "custom",
+            _ => "none",
+        };
+        let clean_bg_fname: String = upd.bg_image_filename.trim().chars().take(96).collect();
+
+        if upd.clear_bg_image {
+            if pattern == "custom" {
+                pattern = "none";
+            }
+            self.conn
+                .execute(
+                    "UPDATE settings
+                     SET secondary_color = ?1, secondary_auto = ?2, bg_pattern = ?3,
+                         bg_opacity = ?4, bg_image_data_uri = '', bg_image_filename = ''
+                     WHERE id = 1",
+                    params![
+                        secondary,
+                        if upd.secondary_auto { 1 } else { 0 },
+                        pattern,
+                        opacity
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        } else if !upd.bg_image_data_uri.trim().is_empty() {
+            let valid_bg = validate_logo_data_uri(upd.bg_image_data_uri)?;
+            if pattern == "none" {
+                pattern = "custom";
+            }
+            self.conn
+                .execute(
+                    "UPDATE settings
+                     SET secondary_color = ?1, secondary_auto = ?2, bg_pattern = ?3,
+                         bg_opacity = ?4, bg_image_data_uri = ?5, bg_image_filename = ?6
+                     WHERE id = 1",
+                    params![
+                        secondary,
+                        if upd.secondary_auto { 1 } else { 0 },
+                        pattern,
+                        opacity,
+                        valid_bg,
+                        clean_bg_fname
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE settings
+                     SET secondary_color = ?1, secondary_auto = ?2, bg_pattern = ?3,
+                         bg_opacity = ?4
+                     WHERE id = 1",
+                    params![
+                        secondary,
+                        if upd.secondary_auto { 1 } else { 0 },
+                        pattern,
+                        opacity
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_appearance(
+        &self,
+        layout_theme: &str,
+        brand_name: &str,
+        accent_color: &str,
+        surface_tone: &str,
+        corner_style: &str,
+        hide_powered_by: bool,
+        monogram_fallback: bool,
+        logo_data_uri: &str,
+        logo_filename: &str,
+        clear_logo: bool,
+    ) -> Result<(), String> {
+        let theme = match layout_theme.trim() {
+            "centered" => "centered",
+            "sidebar" => "sidebar",
+            _ => "editorial",
+        };
+        let tone = match surface_tone.trim() {
+            "crisp" => "crisp",
+            "slate" => "slate",
+            "carbon" => "carbon",
+            _ => "warm",
+        };
+        let corners = match corner_style.trim() {
+            "sharp" => "sharp",
+            "pill" => "pill",
+            _ => "rounded",
+        };
+        let accent = sanitize_hex_color(accent_color);
+        let clean_brand: String = brand_name.trim().chars().take(64).collect();
+        let clean_fname: String = logo_filename.trim().chars().take(96).collect();
+
+        if clear_logo {
+            self.conn
+                .execute(
+                    "UPDATE settings
+                     SET layout_theme = ?1, brand_name = ?2, accent_color = ?3,
+                         surface_tone = ?4, corner_style = ?5, hide_powered_by = ?6,
+                         monogram_fallback = ?7, logo_data_uri = '', logo_filename = ''
+                     WHERE id = 1",
+                    params![
+                        theme,
+                        clean_brand,
+                        accent,
+                        tone,
+                        corners,
+                        if hide_powered_by { 1 } else { 0 },
+                        if monogram_fallback { 1 } else { 0 }
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        } else if !logo_data_uri.trim().is_empty() {
+            let valid_uri = validate_logo_data_uri(logo_data_uri)?;
+            self.conn
+                .execute(
+                    "UPDATE settings
+                     SET layout_theme = ?1, brand_name = ?2, accent_color = ?3,
+                         surface_tone = ?4, corner_style = ?5, hide_powered_by = ?6,
+                         monogram_fallback = ?7, logo_data_uri = ?8, logo_filename = ?9
+                     WHERE id = 1",
+                    params![
+                        theme,
+                        clean_brand,
+                        accent,
+                        tone,
+                        corners,
+                        if hide_powered_by { 1 } else { 0 },
+                        if monogram_fallback { 1 } else { 0 },
+                        valid_uri,
+                        clean_fname
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE settings
+                     SET layout_theme = ?1, brand_name = ?2, accent_color = ?3,
+                         surface_tone = ?4, corner_style = ?5, hide_powered_by = ?6,
+                         monogram_fallback = ?7
+                     WHERE id = 1",
+                    params![
+                        theme,
+                        clean_brand,
+                        accent,
+                        tone,
+                        corners,
+                        if hide_powered_by { 1 } else { 0 },
+                        if monogram_fallback { 1 } else { 0 }
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_appearance(&self) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE settings
+             SET layout_theme = 'editorial',
+                 brand_name = '',
+                 accent_color = '#903F00',
+                 secondary_color = '#FFF1EB',
+                 secondary_auto = 1,
+                 bg_pattern = 'none',
+                 bg_opacity = 15,
+                 bg_image_data_uri = '',
+                 bg_image_filename = '',
+                 surface_tone = 'warm',
+                 corner_style = 'rounded',
+                 hide_powered_by = 0,
+                 monogram_fallback = 1,
+                 logo_data_uri = '',
+                 logo_filename = ''
+             WHERE id = 1",
+            [],
+        )?;
+        Ok(())
     }
 
     pub fn verify_admin_password(&self, password: &str) -> rusqlite::Result<bool> {
@@ -631,6 +1044,34 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_video_preference(
+        &self,
+        provider: &str,
+        static_video_url: &str,
+    ) -> rusqlite::Result<()> {
+        match provider {
+            "google_meet" => {
+                self.conn.execute(
+                    "UPDATE settings SET google_auto_meet = 1 WHERE id = 1",
+                    [],
+                )?;
+            }
+            "static" => {
+                self.conn.execute(
+                    "UPDATE settings SET google_auto_meet = 0, simple_video_mode = 'static', static_video_url = ?1 WHERE id = 1",
+                    params![static_video_url.trim()],
+                )?;
+            }
+            _ => {
+                self.conn.execute(
+                    "UPDATE settings SET google_auto_meet = 0, simple_video_mode = 'jitsi' WHERE id = 1",
+                    [],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update_notification_channels(
         &self,
@@ -661,6 +1102,339 @@ impl Database {
                 telegram_chat_id.trim(),
                 if telegram_enabled { 1 } else { 0 }
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_calendar_sources(&self) -> rusqlite::Result<Vec<CalendarSource>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, label, account_email, google_calendar_id, google_refresh_token,
+                    ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at
+             FROM calendar_sources
+             ORDER BY is_write_target DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], map_calendar_source_row)?;
+        rows.collect()
+    }
+
+    pub fn get_calendar_source(&self, id: i64) -> rusqlite::Result<Option<CalendarSource>> {
+        self.conn
+            .query_row(
+                "SELECT id, kind, label, account_email, google_calendar_id, google_refresh_token,
+                        ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at
+                 FROM calendar_sources WHERE id = ?1",
+                params![id],
+                map_calendar_source_row,
+            )
+            .optional()
+    }
+
+    pub fn get_write_target_google_source(&self) -> rusqlite::Result<Option<CalendarSource>> {
+        self.conn
+            .query_row(
+                "SELECT id, kind, label, account_email, google_calendar_id, google_refresh_token,
+                        ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at
+                 FROM calendar_sources
+                 WHERE kind = 'google_oauth' AND google_refresh_token != ''
+                 ORDER BY is_write_target DESC, id ASC
+                 LIMIT 1",
+                [],
+                map_calendar_source_row,
+            )
+            .optional()
+    }
+
+    pub fn add_or_update_google_source(
+        &self,
+        label: &str,
+        account_email: &str,
+        calendar_id: &str,
+        refresh_token: &str,
+    ) -> Result<CalendarSource, String> {
+        let clean_email = account_email.trim();
+        let clean_cal_id = if calendar_id.trim().is_empty() {
+            "primary"
+        } else {
+            calendar_id.trim()
+        };
+        let clean_token = refresh_token.trim();
+        if clean_token.is_empty() {
+            return Err("Missing Google refresh token.".to_string());
+        }
+
+        let existing_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM calendar_sources
+                 WHERE kind = 'google_oauth' AND lower(account_email) = lower(?1) AND google_calendar_id = ?2",
+                params![clean_email, clean_cal_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let target_id = if let Some(id) = existing_id {
+            self.conn
+                .execute(
+                    "UPDATE calendar_sources
+                     SET google_refresh_token = ?1, check_conflicts = 1, last_error = ''
+                     WHERE id = ?2",
+                    params![clean_token, id],
+                )
+                .map_err(|e| e.to_string())?;
+            id
+        } else {
+            let total: usize = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM calendar_sources", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map_err(|e| e.to_string())? as usize;
+            if total >= MAX_CALENDAR_SOURCES {
+                return Err(format!(
+                    "Maximum of {MAX_CALENDAR_SOURCES} connected calendars reached. Remove one before adding another."
+                ));
+            }
+            let has_write_target: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM calendar_sources WHERE kind = 'google_oauth' AND is_write_target = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let google_count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM calendar_sources WHERE kind = 'google_oauth'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let final_label = if !label.trim().is_empty() {
+                label.trim().to_string()
+            } else if google_count == 0 {
+                "Personal Google".to_string()
+            } else {
+                format!("Google Account {}", google_count + 1)
+            };
+            let is_write = if has_write_target == 0 { 1 } else { 0 };
+            let now = Utc::now().to_rfc3339();
+            self.conn
+                .execute(
+                    "INSERT INTO calendar_sources
+                     (kind, label, account_email, google_calendar_id, google_refresh_token, ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at)
+                     VALUES ('google_oauth', ?1, ?2, ?3, ?4, '', 1, ?5, 0, '', ?6)",
+                    params![final_label, clean_email, clean_cal_id, clean_token, is_write, now],
+                )
+                .map_err(|e| e.to_string())?;
+            self.conn.last_insert_rowid()
+        };
+
+        let src = self
+            .get_calendar_source(target_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Failed to load saved calendar source.".to_string())?;
+
+        if src.is_write_target {
+            let _ = self.conn.execute(
+                "UPDATE settings
+                 SET google_refresh_token = ?1, google_account_email = ?2,
+                     google_calendar_id = ?3, calendar_mode = 'advanced'
+                 WHERE id = 1",
+                params![src.google_refresh_token, src.account_email, src.google_calendar_id],
+            );
+        }
+        Ok(src)
+    }
+
+    pub fn add_ics_source(&self, label: &str, ics_url: &str) -> Result<CalendarSource, String> {
+        let clean_url = ics_url.trim();
+        let parsed = reqwest::Url::parse(clean_url)
+            .map_err(|_| "Please enter a valid https:// calendar (.ics) URL.".to_string())?;
+        if parsed.scheme() != "https" {
+            return Err("Calendar feed URL must use https://.".to_string());
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "Calendar feed URL is missing a host.".to_string())?;
+        if crate::outbound::is_private_or_loopback_host(host) {
+            return Err("Private or local network calendar URLs are not allowed.".to_string());
+        }
+
+        let final_label = if label.trim().is_empty() {
+            derive_ics_label(clean_url)
+        } else {
+            label.trim().chars().take(64).collect()
+        };
+
+        let existing_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM calendar_sources WHERE kind = 'ics' AND ics_url = ?1",
+                params![clean_url],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let target_id = if let Some(id) = existing_id {
+            self.conn
+                .execute(
+                    "UPDATE calendar_sources
+                     SET label = ?1, check_conflicts = 1, last_error = ''
+                     WHERE id = ?2",
+                    params![final_label, id],
+                )
+                .map_err(|e| e.to_string())?;
+            id
+        } else {
+            let total: usize = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM calendar_sources", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map_err(|e| e.to_string())? as usize;
+            if total >= MAX_CALENDAR_SOURCES {
+                return Err(format!(
+                    "Maximum of {MAX_CALENDAR_SOURCES} connected calendars reached. Remove one before adding another."
+                ));
+            }
+            let now = Utc::now().to_rfc3339();
+            self.conn
+                .execute(
+                    "INSERT INTO calendar_sources
+                     (kind, label, account_email, google_calendar_id, google_refresh_token, ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at)
+                     VALUES ('ics', ?1, '', '', '', ?2, 1, 0, 0, '', ?3)",
+                    params![final_label, clean_url, now],
+                )
+                .map_err(|e| e.to_string())?;
+            self.conn.last_insert_rowid()
+        };
+
+        self.get_calendar_source(target_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Failed to load saved iCal source.".to_string())
+    }
+
+    pub fn toggle_calendar_source(&self, id: i64) -> Result<bool, String> {
+        let cur: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT check_conflicts FROM calendar_sources WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(val) = cur else {
+            return Err("Calendar source not found.".to_string());
+        };
+        let next = if val != 0 { 0 } else { 1 };
+        self.conn
+            .execute(
+                "UPDATE calendar_sources SET check_conflicts = ?1 WHERE id = ?2",
+                params![next, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(next != 0)
+    }
+
+    pub fn set_write_target_calendar(&self, id: i64) -> Result<(), String> {
+        let src = self
+            .get_calendar_source(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Calendar source not found.".to_string())?;
+        if src.kind != "google_oauth" {
+            return Err("Only Google Calendar accounts can be set as the write target.".to_string());
+        }
+        self.conn
+            .execute(
+                "UPDATE calendar_sources SET is_write_target = CASE WHEN id = ?1 THEN 1 ELSE 0 END",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "UPDATE settings
+                 SET google_refresh_token = ?1, google_account_email = ?2,
+                     google_calendar_id = ?3, calendar_mode = 'advanced'
+                 WHERE id = 1",
+                params![src.google_refresh_token, src.account_email, src.google_calendar_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_calendar_source(&self, id: i64) -> Result<(), String> {
+        let existing = self
+            .get_calendar_source(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Calendar source not found.".to_string())?;
+
+        self.conn
+            .execute("DELETE FROM calendar_sources WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "DELETE FROM busy_blocks WHERE source = ?1",
+                params![format!("cal:{id}")],
+            )
+            .map_err(|e| e.to_string())?;
+
+        if existing.is_write_target {
+            if let Ok(Some(next_google)) = self.get_write_target_google_source() {
+                let _ = self.set_write_target_calendar(next_google.id);
+            } else {
+                let _ = self.conn.execute(
+                    "UPDATE settings
+                     SET google_refresh_token = '', google_account_email = '', calendar_mode = 'simple'
+                     WHERE id = 1",
+                    [],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn replace_calendar_source_cache(
+        &mut self,
+        source_id: i64,
+        blocks: &[(DateTime<Utc>, DateTime<Utc>)],
+    ) -> rusqlite::Result<()> {
+        let source_key = format!("cal:{source_id}");
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM busy_blocks WHERE source = ?1",
+            params![source_key],
+        )?;
+        for (start, end) in blocks {
+            tx.execute(
+                "INSERT INTO busy_blocks (source, title, start_utc, end_utc) VALUES (?1, 'Connected Calendar', ?2, ?3)",
+                params![source_key, start.to_rfc3339(), end.to_rfc3339()],
+            )?;
+        }
+        tx.execute(
+            "UPDATE calendar_sources SET cached_count = ?1, last_error = '' WHERE id = ?2",
+            params![blocks.len() as i64, source_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_calendar_source_error(&self, source_id: i64, err: &str) -> rusqlite::Result<()> {
+        let short: String = err.chars().take(180).collect();
+        self.conn.execute(
+            "UPDATE calendar_sources SET last_error = ?1 WHERE id = ?2",
+            params![short, source_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_legacy_external_caches(&self) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM busy_blocks WHERE source IN ('google_cache', 'ics_cache')",
+            [],
         )?;
         Ok(())
     }
@@ -725,6 +1499,26 @@ impl Database {
             params![buffer_minutes.clamp(0, 120), daily_cap.clamp(1, 50)],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_availability_and_tz(
+        &mut self,
+        rules: &[AvailabilityRule],
+        buffer_minutes: i64,
+        daily_cap: i64,
+        host_timezone: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        self.update_availability(rules, buffer_minutes, daily_cap)?;
+        if let Some(tz) = host_timezone {
+            let trimmed = tz.trim();
+            if !trimmed.is_empty() && trimmed.parse::<chrono_tz::Tz>().is_ok() {
+                self.conn.execute(
+                    "UPDATE settings SET host_timezone = ?1 WHERE id = 1",
+                    params![trimmed],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -1078,7 +1872,10 @@ impl Database {
             "SELECT id, source, title, start_utc, end_utc
              FROM busy_blocks
              WHERE end_utc > ?1 AND start_utc < ?2
-               AND source IN ('focus', ?3)
+               AND (
+                 source IN ('focus', ?3)
+                 OR source IN (SELECT 'cal:' || id FROM calendar_sources WHERE check_conflicts = 1)
+               )
              ORDER BY start_utc ASC",
         )?;
         let rows = stmt.query_map(
@@ -1096,6 +1893,35 @@ impl Database {
             },
         )?;
         rows.collect()
+    }
+
+    pub fn list_focus_blocks(&self, from_utc: DateTime<Utc>) -> rusqlite::Result<Vec<BusyBlock>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source, title, start_utc, end_utc
+             FROM busy_blocks
+             WHERE source = 'focus' AND end_utc >= ?1
+             ORDER BY start_utc ASC",
+        )?;
+        let rows = stmt.query_map(params![from_utc.to_rfc3339()], |r| {
+            let s: String = r.get(3)?;
+            let e: String = r.get(4)?;
+            Ok(BusyBlock {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                title: r.get(2)?,
+                start_utc: parse_utc(&s),
+                end_utc: parse_utc(&e),
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn delete_focus_block(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM busy_blocks WHERE id = ?1 AND source = 'focus'",
+            params![id],
+        )?;
+        Ok(())
     }
 
     pub fn create_burn_link(
@@ -1238,7 +2064,10 @@ impl Database {
         let busy_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM busy_blocks
              WHERE end_utc > ?1 AND start_utc < ?2
-               AND source IN ('focus', ?3)",
+               AND (
+                 source IN ('focus', ?3)
+                 OR source IN (SELECT 'cal:' || id FROM calendar_sources WHERE check_conflicts = 1)
+               )",
             params![req.start_utc.to_rfc3339(), req.end_utc.to_rfc3339(), external_source],
             |r| r.get(0),
         )?;
@@ -1371,7 +2200,10 @@ impl Database {
         let busy_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM busy_blocks
              WHERE end_utc > ?1 AND start_utc < ?2
-               AND source IN ('focus', ?3)",
+               AND (
+                 source IN ('focus', ?3)
+                 OR source IN (SELECT 'cal:' || id FROM calendar_sources WHERE check_conflicts = 1)
+               )",
             params![new_start.to_rfc3339(), new_end.to_rfc3339(), external_source],
             |r| r.get(0),
         )?;
@@ -1666,6 +2498,119 @@ fn parse_utc(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
+}
+
+fn map_calendar_source_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CalendarSource> {
+    Ok(CalendarSource {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        label: r.get(2)?,
+        account_email: r.get(3)?,
+        google_calendar_id: r.get(4)?,
+        google_refresh_token: r.get(5)?,
+        ics_url: r.get(6)?,
+        check_conflicts: r.get::<_, i64>(7)? != 0,
+        is_write_target: r.get::<_, i64>(8)? != 0,
+        cached_count: r.get(9)?,
+        last_error: r.get(10)?,
+        created_at: r.get(11)?,
+    })
+}
+
+pub fn derive_ics_label(url: &str) -> String {
+    if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_lowercase();
+            if h.contains("icloud.com") {
+                return "Apple iCloud".to_string();
+            }
+            if h.contains("outlook.") || h.contains("office365.") || h.contains("live.com") {
+                return "Outlook / 365".to_string();
+            }
+            if h.contains("proton.") {
+                return "Proton Calendar".to_string();
+            }
+            if h.contains("google.com") {
+                return "Google iCal Feed".to_string();
+            }
+            return host.to_string();
+        }
+    }
+    "iCal Feed".to_string()
+}
+
+pub fn sanitize_hex_color(raw: &str) -> String {
+    sanitize_hex_color_or(raw, "#903F00")
+}
+
+pub fn sanitize_hex_color_or(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        format!("#{}", trimmed.to_ascii_uppercase())
+    } else {
+        fallback.to_string()
+    }
+}
+
+pub fn validate_logo_data_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 380_000 {
+        return Err("Logo file is too large (max 256 KB).".to_string());
+    }
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "data:image/svg+xml;base64,",
+        "data:image/png;base64,",
+        "data:image/webp;base64,",
+        "data:image/jpeg;base64,",
+    ];
+    let Some(prefix) = ALLOWED_PREFIXES.iter().find(|p| trimmed.starts_with(*p)) else {
+        return Err("Logo must be an SVG, PNG, WebP, or JPEG image.".to_string());
+    };
+    let payload = &trimmed[prefix.len()..];
+    if payload.is_empty()
+        || !payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return Err("Invalid base64 image payload.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn compute_monogram(brand_name: &str, host_name: &str) -> String {
+    let clean = brand_name.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("rustcal") {
+        return "RC".to_string();
+    }
+    let words: Vec<&str> = clean.split_whitespace().filter(|w| !w.is_empty()).collect();
+    if words.len() >= 2 {
+        let mut out = String::new();
+        for w in words.iter().take(2) {
+            if let Some(ch) = w.chars().find(|c| c.is_alphanumeric()) {
+                out.extend(ch.to_uppercase());
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let single: String = clean
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .flat_map(|c| c.to_uppercase())
+        .collect();
+    if !single.is_empty() {
+        return single;
+    }
+    host_name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "RC".to_string())
 }
 
 pub fn validate_meeting_slug(raw: &str) -> Result<String, String> {

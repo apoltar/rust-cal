@@ -6,7 +6,7 @@ use lettre::message::{Attachment, MultiPart, SinglePart};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde_json::json;
 
-use crate::db::{random_hex, Booking, MeetingType, Settings};
+use crate::db::{random_hex, Booking, CalendarSource, MeetingType, Settings};
 use crate::ics::{generate_booking_ics, parse_busy_intervals};
 use crate::slots::parse_tz;
 use crate::AppState;
@@ -29,15 +29,31 @@ pub async fn provision_meeting(
     start_utc: DateTime<Utc>,
     end_utc: DateTime<Utc>,
 ) -> ProvisionedMeeting {
-    if settings.calendar_mode == "advanced"
-        && settings.google_write_sync
-        && !settings.google_refresh_token.is_empty()
+    let write_target = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_write_target_google_source().ok().flatten());
+
+    let (refresh_token, calendar_id) = match write_target {
+        Some(src) => (src.google_refresh_token, src.google_calendar_id),
+        None if settings.calendar_mode == "advanced" && !settings.google_refresh_token.is_empty() => (
+            settings.google_refresh_token.clone(),
+            settings.google_calendar_id.clone(),
+        ),
+        _ => (String::new(), String::new()),
+    };
+
+    if settings.google_write_sync
+        && !refresh_token.is_empty()
         && !settings.google_client_id.is_empty()
         && !settings.google_client_secret.is_empty()
     {
-        if let Ok((event_id, meet_link)) = create_google_event(
+        if let Ok((event_id, meet_link)) = create_google_event_for(
             state,
             settings,
+            &refresh_token,
+            &calendar_id,
             meeting,
             guest_name,
             guest_email,
@@ -253,8 +269,148 @@ pub async fn refresh_google_busy_cache(state: &AppState) -> Result<usize, String
     Ok(count)
 }
 
-/// Ensures external calendar busy blocks (`google_cache` in Advanced Mode or `ics_cache` in Simple Mode)
-/// are refreshed if older than `max_age`. Fails soft on network hiccups, falling back to cached SQLite blocks.
+/// Syncs a single connected calendar source (`google_oauth` or `ics`) into `busy_blocks` (`cal:<id>`).
+pub async fn refresh_single_calendar_source(
+    state: &AppState,
+    settings: &Settings,
+    src: &CalendarSource,
+) -> Result<usize, String> {
+    if src.kind == "google_oauth" {
+        if src.google_refresh_token.trim().is_empty()
+            || settings.google_client_id.trim().is_empty()
+            || settings.google_client_secret.trim().is_empty()
+        {
+            return Err("Google OAuth credentials are missing.".to_string());
+        }
+        let access_token =
+            refresh_google_access_token_for(state, settings, &src.google_refresh_token).await?;
+        let calendar_id = if src.google_calendar_id.trim().is_empty() {
+            "primary"
+        } else {
+            src.google_calendar_id.trim()
+        };
+        let now = Utc::now();
+        let windows = [
+            (now - Duration::days(1), now + Duration::days(59)),
+            (now + Duration::days(59), now + Duration::days(119)),
+        ];
+        let mut all_blocks = Vec::new();
+        for (w_start, w_end) in windows {
+            let payload = json!({
+                "timeMin": w_start.to_rfc3339(),
+                "timeMax": w_end.to_rfc3339(),
+                "items": [{ "id": calendar_id }]
+            });
+            let (status, body, host) = state
+                .outbound
+                .post_json(
+                    "https://www.googleapis.com/calendar/v3/freeBusy",
+                    settings,
+                    Some(&access_token),
+                    &payload,
+                    "google_calendar_freebusy",
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Ok(db) = state.db.lock() {
+                let _ = db.record_outbound_audit(&host, "google_calendar_freebusy", true, status);
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("Google freeBusy failed ({status})"));
+            }
+            let mut parsed = parse_google_freebusy_response(&body)?;
+            all_blocks.append(&mut parsed);
+        }
+        all_blocks.sort_unstable();
+        all_blocks.dedup();
+        let count = all_blocks.len();
+        let mut db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
+        db.replace_calendar_source_cache(src.id, &all_blocks)
+            .map_err(|e| e.to_string())?;
+        Ok(count)
+    } else if src.kind == "ics" {
+        if src.ics_url.trim().is_empty() {
+            return Ok(0);
+        }
+        let (status, body, host) = match state
+            .outbound
+            .get_text(&src.ics_url, settings, "ics_busy_sync")
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if let Ok(db) = state.db.lock() {
+                    let _ = db.record_outbound_audit(&src.ics_url, "ics_busy_sync", false, 0);
+                }
+                return Err(err.to_string());
+            }
+        };
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_outbound_audit(&host, "ics_busy_sync", true, status);
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("Calendar feed returned HTTP {status}"));
+        }
+        let tz = parse_tz(&settings.host_timezone);
+        let intervals = parse_busy_intervals(&body, tz);
+        let count = intervals.len();
+        let mut db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
+        db.replace_calendar_source_cache(src.id, &intervals)
+            .map_err(|e| e.to_string())?;
+        Ok(count)
+    } else {
+        Ok(0)
+    }
+}
+
+/// Refreshes every enabled calendar source in `calendar_sources` (up to 5).
+/// Errors on one calendar are recorded on that source without aborting sibling calendars.
+pub async fn refresh_all_calendar_sources(state: &AppState) -> Result<(usize, usize), String> {
+    let (settings, sources) = {
+        let db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let settings = db.get_settings().map_err(|e| e.to_string())?;
+        let sources = db.list_calendar_sources().map_err(|e| e.to_string())?;
+        if !sources.is_empty() {
+            let _ = db.clear_legacy_external_caches();
+        }
+        (settings, sources)
+    };
+
+    let mut synced_calendars = 0usize;
+    let mut total_events = 0usize;
+    let mut first_err: Option<String> = None;
+
+    for src in sources.into_iter().filter(|s| s.check_conflicts) {
+        match refresh_single_calendar_source(state, &settings, &src).await {
+            Ok(n) => {
+                synced_calendars += 1;
+                total_events += n;
+            }
+            Err(err) => {
+                if let Ok(db) = state.db.lock() {
+                    let _ = db.set_calendar_source_error(src.id, &err);
+                }
+                if first_err.is_none() {
+                    first_err = Some(format!("{}: {err}", src.label));
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = state.last_external_sync.lock() {
+        *guard = Some(Instant::now());
+    }
+
+    if synced_calendars == 0 {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+    Ok((synced_calendars, total_events))
+}
+
+/// Ensures external calendar busy blocks are refreshed if older than `max_age`.
+/// Fails soft on network hiccups, falling back to cached busy blocks.
 pub async fn ensure_external_busy_fresh(state: &AppState, max_age: std::time::Duration) {
     if !max_age.is_zero() {
         if let Ok(guard) = state.last_external_sync.lock() {
@@ -264,6 +420,21 @@ pub async fn ensure_external_busy_fresh(state: &AppState, max_age: std::time::Du
                 }
             }
         }
+    }
+
+    let has_multi_sources = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.list_calendar_sources().ok())
+        .map(|v| v.iter().any(|s| s.check_conflicts))
+        .unwrap_or(false);
+
+    if has_multi_sources {
+        if let Err(err) = refresh_all_calendar_sources(state).await {
+            eprintln!("[rustcal] multi-calendar sync warning: {err}");
+        }
+        return;
     }
 
     let sync_target = state.db.lock().ok().and_then(|db| {
@@ -294,6 +465,90 @@ pub async fn ensure_external_busy_fresh(state: &AppState, max_age: std::time::Du
         }
         _ => {}
     }
+}
+
+/// Auto-discovers `telegram_chat_id` via `getUpdates` when blank and sends a live test ping.
+pub async fn verify_and_test_telegram(state: &AppState) -> Result<String, String> {
+    let settings = {
+        let db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
+        db.get_settings().map_err(|e| e.to_string())?
+    };
+
+    let token = settings.telegram_bot_token.trim();
+    if token.is_empty() {
+        return Err("Save a Telegram Bot Token first.".to_string());
+    }
+
+    let chat_id = if !settings.telegram_chat_id.trim().is_empty() {
+        settings.telegram_chat_id.trim().to_string()
+    } else {
+        let updates_url = format!("https://api.telegram.org/bot{token}/getUpdates");
+        let (status, body, host) = state
+            .outbound
+            .get_text(&updates_url, &settings, "telegram_get_updates")
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_outbound_audit(&host, "telegram_get_updates", true, status);
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("Telegram getUpdates failed ({status}). Check your Bot Token."));
+        }
+        let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let found = v
+            .get("result")
+            .and_then(|r| r.as_array())
+            .and_then(|arr| {
+                arr.iter().rev().find_map(|item| {
+                    let chat_val = item
+                        .pointer("/message/chat/id")
+                        .or_else(|| item.pointer("/my_chat_member/chat/id"))
+                        .or_else(|| item.pointer("/edited_message/chat/id"))?;
+                    chat_val
+                        .as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| chat_val.as_str().map(str::to_string))
+                })
+            });
+
+        let Some(detected_id) = found else {
+            return Err(
+                "No chat found yet — open your bot in Telegram, press Start (/start), and click Auto-Detect & Test again."
+                    .to_string(),
+            );
+        };
+
+        if let Ok(db) = state.db.lock() {
+            let _ = db.update_notification_channels(
+                "",
+                "",
+                "",
+                &settings.smtp_from,
+                "",
+                &detected_id,
+                true,
+            );
+        }
+        detected_id
+    };
+
+    let send_url = format!("https://api.telegram.org/bot{token}/sendMessage");
+    let payload = json!({
+        "chat_id": chat_id,
+        "text": format!("[RustCal] Telegram alerts connected for {}.", settings.public_base_url)
+    });
+    let (status, body, host) = state
+        .outbound
+        .post_json(&send_url, &settings, None, &payload, "telegram_test_ping")
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(db) = state.db.lock() {
+        let _ = db.record_outbound_audit(&host, "telegram_test_ping", true, status);
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("Telegram sendMessage failed ({status}): {body}"));
+    }
+    Ok(chat_id)
 }
 
 /// Resolves recipient emails (guest + effective owner email, falling back to connected Google account email).
@@ -332,15 +587,28 @@ pub async fn dispatch_notifications(
     meeting: MeetingType,
     cancelled: bool,
 ) {
-    // 0. In Advanced Mode, sync reschedule/cancel to Google Calendar so Google also updates/cancels invites
-    if settings.calendar_mode == "advanced"
-        && settings.google_write_sync
-        && !settings.google_refresh_token.is_empty()
-    {
+    // 0. Sync reschedule/cancel to Google Calendar write target when connected
+    let write_target = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_write_target_google_source().ok().flatten());
+    let (wt_token, wt_cal_id) = match write_target {
+        Some(src) => (src.google_refresh_token, src.google_calendar_id),
+        None if settings.calendar_mode == "advanced" && !settings.google_refresh_token.is_empty() => (
+            settings.google_refresh_token.clone(),
+            settings.google_calendar_id.clone(),
+        ),
+        _ => (String::new(), String::new()),
+    };
+
+    if settings.google_write_sync && !wt_token.is_empty() {
         if let Some(ref event_id) = booking.google_event_id {
-            let _ = update_or_cancel_google_event(
+            let _ = update_or_cancel_google_event_for(
                 &state,
                 &settings,
+                &wt_token,
+                &wt_cal_id,
                 event_id,
                 &booking,
                 &meeting,
@@ -542,10 +810,11 @@ pub fn google_oauth_authorize_url(settings: &Settings, state_nonce: &str) -> Str
     );
     let scopes = "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email";
     format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={}",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt={}&state={}",
         urlencoding::encode(&settings.google_client_id),
         urlencoding::encode(&redirect),
         urlencoding::encode(scopes),
+        urlencoding::encode("consent select_account"),
         urlencoding::encode(state_nonce),
     )
 }
@@ -626,10 +895,18 @@ async fn refresh_google_access_token(
     state: &AppState,
     settings: &Settings,
 ) -> Result<String, String> {
+    refresh_google_access_token_for(state, settings, &settings.google_refresh_token).await
+}
+
+async fn refresh_google_access_token_for(
+    state: &AppState,
+    settings: &Settings,
+    refresh_token: &str,
+) -> Result<String, String> {
     let form = [
         ("client_id", settings.google_client_id.as_str()),
         ("client_secret", settings.google_client_secret.as_str()),
-        ("refresh_token", settings.google_refresh_token.as_str()),
+        ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
     ];
     let (status, body, host) = state
@@ -656,9 +933,11 @@ async fn refresh_google_access_token(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_google_event(
+async fn create_google_event_for(
     state: &AppState,
     settings: &Settings,
+    refresh_token: &str,
+    google_calendar_id: &str,
     meeting: &MeetingType,
     guest_name: &str,
     guest_email: &str,
@@ -666,8 +945,13 @@ async fn create_google_event(
     start_utc: DateTime<Utc>,
     end_utc: DateTime<Utc>,
 ) -> Result<(String, Option<String>), String> {
-    let access_token = refresh_google_access_token(state, settings).await?;
-    let cal_id = urlencoding::encode(&settings.google_calendar_id);
+    let access_token = refresh_google_access_token_for(state, settings, refresh_token).await?;
+    let cal_str = if google_calendar_id.trim().is_empty() {
+        "primary"
+    } else {
+        google_calendar_id.trim()
+    };
+    let cal_id = urlencoding::encode(cal_str);
     let url = if settings.google_auto_meet {
         format!(
             "https://www.googleapis.com/calendar/v3/calendars/{cal_id}/events?conferenceDataVersion=1&sendUpdates=all"
@@ -726,16 +1010,24 @@ async fn create_google_event(
     Ok((event_id, meet_link))
 }
 
-async fn update_or_cancel_google_event(
+#[allow(clippy::too_many_arguments)]
+async fn update_or_cancel_google_event_for(
     state: &AppState,
     settings: &Settings,
+    refresh_token: &str,
+    google_calendar_id: &str,
     event_id: &str,
     booking: &Booking,
     meeting: &MeetingType,
     cancelled: bool,
 ) -> Result<(), String> {
-    let access_token = refresh_google_access_token(state, settings).await?;
-    let cal_id = urlencoding::encode(&settings.google_calendar_id);
+    let access_token = refresh_google_access_token_for(state, settings, refresh_token).await?;
+    let cal_str = if google_calendar_id.trim().is_empty() {
+        "primary"
+    } else {
+        google_calendar_id.trim()
+    };
+    let cal_id = urlencoding::encode(cal_str);
     let ev_id = urlencoding::encode(event_id);
     let url = format!(
         "https://www.googleapis.com/calendar/v3/calendars/{cal_id}/events/{ev_id}?sendUpdates=all"
@@ -774,21 +1066,29 @@ async fn update_or_cancel_google_event(
     Ok(())
 }
 
-/// Pushes upcoming confirmed SQLite bookings that have no `google_event_id` into Google Calendar.
+/// Pushes upcoming confirmed bookings that have no `google_event_id` into the write-target Google Calendar.
 pub async fn sync_existing_bookings_to_google(state: &AppState) -> Result<usize, String> {
-    let (settings, unsynced, meetings) = {
+    let (settings, write_target, unsynced, meetings) = {
         let db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
         let settings = db.get_settings().map_err(|e| e.to_string())?;
+        let write_target = db
+            .get_write_target_google_source()
+            .map_err(|e| e.to_string())?;
         let unsynced = db
             .list_unsynced_upcoming_bookings()
             .map_err(|e| e.to_string())?;
         let meetings = db.list_meeting_types().map_err(|e| e.to_string())?;
-        (settings, unsynced, meetings)
+        (settings, write_target, unsynced, meetings)
     };
 
-    if settings.google_refresh_token.is_empty() {
-        return Err("Google OAuth is not connected yet".to_string());
-    }
+    let (refresh_token, cal_id) = match write_target {
+        Some(src) => (src.google_refresh_token, src.google_calendar_id),
+        None if !settings.google_refresh_token.is_empty() => (
+            settings.google_refresh_token.clone(),
+            settings.google_calendar_id.clone(),
+        ),
+        _ => return Err("Google Calendar is not connected yet".to_string()),
+    };
 
     let mut synced = 0usize;
     for booking in unsynced {
@@ -805,9 +1105,11 @@ pub async fn sync_existing_bookings_to_google(state: &AppState) -> Result<usize,
                 location_label: String::new(),
                 active: true,
             });
-        if let Ok((event_id, meet_link)) = create_google_event(
+        if let Ok((event_id, meet_link)) = create_google_event_for(
             state,
             &settings,
+            &refresh_token,
+            &cal_id,
             &meeting,
             &booking.guest_name,
             &booking.guest_email,
