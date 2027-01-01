@@ -656,7 +656,7 @@ impl Database {
     pub fn list_meeting_types(&self) -> rusqlite::Result<Vec<MeetingType>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, slug, title, duration_minutes, description, location_label, active
-             FROM meeting_types WHERE active = 1 ORDER BY id ASC",
+             FROM meeting_types WHERE active = 1 ORDER BY duration_minutes ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(MeetingType {
@@ -670,6 +670,139 @@ impl Database {
             })
         })?;
         rows.collect()
+    }
+
+    pub fn list_all_meeting_types(&self) -> rusqlite::Result<Vec<MeetingType>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, slug, title, duration_minutes, description, location_label, active
+             FROM meeting_types ORDER BY active DESC, duration_minutes ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MeetingType {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                title: r.get(2)?,
+                duration_minutes: r.get(3)?,
+                description: r.get(4)?,
+                location_label: r.get(5)?,
+                active: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn upsert_meeting_type(
+        &self,
+        slug: &str,
+        title: &str,
+        duration_minutes: i64,
+        location_label: &str,
+        description: &str,
+    ) -> Result<MeetingType, String> {
+        let clean_slug = validate_meeting_slug(slug)?;
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err("Meeting title is required.".to_string());
+        }
+        let duration = duration_minutes.clamp(10, 240);
+        let location = if location_label.trim().is_empty() {
+            "Google Meet / Auto-Jitsi"
+        } else {
+            location_label.trim()
+        };
+        let desc = description.trim();
+
+        self.conn
+            .execute(
+                "INSERT INTO meeting_types (slug, title, duration_minutes, description, location_label, active)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1)
+                 ON CONFLICT(slug) DO UPDATE SET
+                   title = excluded.title,
+                   duration_minutes = excluded.duration_minutes,
+                   description = excluded.description,
+                   location_label = excluded.location_label,
+                   active = 1",
+                params![clean_slug, clean_title, duration, desc, location],
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.get_meeting_type_by_slug(&clean_slug)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Failed to load saved meeting type.".to_string())
+    }
+
+    pub fn toggle_meeting_type(&self, id: i64) -> Result<(), String> {
+        let current: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT active FROM meeting_types WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some(active) = current else {
+            return Err("Meeting type not found.".to_string());
+        };
+
+        if active != 0 {
+            let active_count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM meeting_types WHERE active = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if active_count <= 1 {
+                return Err("Keep at least one active meeting type.".to_string());
+            }
+        }
+
+        let next = if active != 0 { 0 } else { 1 };
+        self.conn
+            .execute(
+                "UPDATE meeting_types SET active = ?1 WHERE id = ?2",
+                params![next, id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_meeting_type(&self, id: i64) -> Result<(), String> {
+        let active: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT active FROM meeting_types WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some(is_active) = active else {
+            return Err("Meeting type not found.".to_string());
+        };
+
+        if is_active != 0 {
+            let active_count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM meeting_types WHERE active = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if active_count <= 1 {
+                return Err("Cannot delete the only active meeting type.".to_string());
+            }
+        }
+
+        self.conn
+            .execute("DELETE FROM meeting_types WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn get_meeting_type_by_slug(&self, slug: &str) -> rusqlite::Result<Option<MeetingType>> {
@@ -1302,6 +1435,28 @@ fn parse_utc(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
+}
+
+pub fn validate_meeting_slug(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim().trim_start_matches('/').to_ascii_lowercase();
+    if cleaned.is_empty() || cleaned.len() > 48 {
+        return Err("Slug must be between 1 and 48 characters.".to_string());
+    }
+    if cleaned.starts_with('-')
+        || cleaned.ends_with('-')
+        || !cleaned
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err("Slug may only contain lowercase letters, numbers, and hyphens.".to_string());
+    }
+    const RESERVED: &[&str] = &[
+        "admin", "setup", "mcp", "static", "healthz", "b", "login", "logout",
+    ];
+    if RESERVED.contains(&cleaned.as_str()) {
+        return Err(format!("Slug '/{cleaned}' is reserved by RustCal."));
+    }
+    Ok(cleaned)
 }
 
 pub fn random_hex(num_bytes: usize) -> String {

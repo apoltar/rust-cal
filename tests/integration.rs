@@ -296,7 +296,7 @@ fn mcp_jsonrpc_tools_and_scope_enforcement() {
         &full_scopes,
     )
     .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
 
     // 3. Scope enforcement: read-only token denied create_burn_link
     let denied = handle_jsonrpc(
@@ -421,4 +421,62 @@ fn notification_recipients_include_both_guest_and_owner_with_google_fallback() {
         rustcal::providers::ics_mime_type(true),
         "text/calendar; method=CANCEL; charset=utf-8"
     );
+}
+
+#[test]
+fn meeting_types_crud_validation_and_mcp_upsert() {
+    let db = Database::open_in_memory().expect("db");
+
+    // Reserved slug rejected
+    assert!(db
+        .upsert_meeting_type("admin", "Bad", 30, "", "")
+        .is_err());
+
+    // Create 15m and 60m meeting types
+    let mt15 = db
+        .upsert_meeting_type("/15m", "Quick Intro", 15, "Auto-Jitsi", "Fast chat")
+        .expect("15m created");
+    assert_eq!(mt15.slug, "15m");
+    assert_eq!(mt15.duration_minutes, 15);
+
+    // Update existing 15m by slug
+    let mt15_updated = db
+        .upsert_meeting_type("15m", "Quick Intro v2", 20, "Google Meet", "Updated")
+        .expect("15m updated");
+    assert_eq!(mt15_updated.title, "Quick Intro v2");
+    assert_eq!(mt15_updated.duration_minutes, 20);
+
+    // Can pause/delete when another active type exists
+    db.toggle_meeting_type(mt15_updated.id).expect("pause 15m");
+    assert_eq!(db.list_meeting_types().unwrap().len(), 1);
+    assert_eq!(db.list_all_meeting_types().unwrap().len(), 2);
+
+    // Cannot pause or delete the last remaining active type (30m)
+    let only_active = db.list_meeting_types().unwrap()[0].id;
+    assert!(db.toggle_meeting_type(only_active).is_err());
+    assert!(db.delete_meeting_type(only_active).is_err());
+
+    // Upsert via MCP JSON-RPC
+    let state = AppState::new(db);
+    let scopes = parse_scopes("write:bookings");
+    let res = handle_jsonrpc(
+        &state,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "upsert_meeting_type",
+                "arguments": {
+                    "slug": "deep-dive",
+                    "title": "60m Architecture Deep Dive",
+                    "duration_minutes": 60
+                }
+            }
+        }),
+        &scopes,
+    )
+    .unwrap();
+    let text = res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("/deep-dive"));
 }

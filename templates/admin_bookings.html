@@ -23,6 +23,10 @@
   </header>
 
   <main class="container">
+    {% if !flash_error.is_empty() %}
+    <div class="banner banner-error">{{ flash_error }}</div>
+    {% endif %}
+
     {% if !flash.is_empty() %}
     <div class="banner banner-success">
       <span>{{ flash }}</span>
@@ -203,6 +207,121 @@
         {% endfor %}
       </div>
       {% endif %}
+    </section>
+
+    <!-- Meeting Types Management -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Meeting Types</h2>
+          <p class="card-subtitle">Each meeting type gets its own public URL (e.g. /15m, /30m, /60m) and appears in the 1-Time Burn Link dropdown. Reuse an existing slug to update it.</p>
+        </div>
+        <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ all_meeting_types.len() }} types</span>
+      </div>
+
+      <table class="data-table desktop-table" style="margin-bottom: 18px;">
+        <thead>
+          <tr>
+            <th>Public URL</th>
+            <th>Title &amp; Description</th>
+            <th>Duration</th>
+            <th>Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for mt in all_meeting_types %}
+          <tr>
+            <td>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <a class="mono" style="font-size: 13px;" href="/{{ mt.slug }}" target="_blank" rel="noopener">/{{ mt.slug }}</a>
+                <button type="button" class="btn btn-sm" data-copy="{{ mt.full_url }}">Copy</button>
+              </div>
+            </td>
+            <td>
+              <div style="font-weight: 600;">{{ mt.title }}</div>
+              {% if !mt.description.is_empty() %}
+              <div style="font-size: 12px; color: var(--on-surface-variant);">{{ mt.description }}</div>
+              {% endif %}
+            </td>
+            <td><span class="badge mono">{{ mt.duration_minutes }} min</span></td>
+            <td>
+              {% if mt.active %}
+              <span class="badge badge-success">Active</span>
+              {% else %}
+              <span class="badge">Paused</span>
+              {% endif %}
+            </td>
+            <td>
+              <div style="display: flex; gap: 6px;">
+                <form method="post" action="/admin/meeting-types/{{ mt.id }}/toggle" style="margin: 0;">
+                  <button type="submit" class="btn btn-sm">{% if mt.active %}Pause{% else %}Enable{% endif %}</button>
+                </form>
+                <form method="post" action="/admin/meeting-types/{{ mt.id }}/delete" style="margin: 0;">
+                  <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <div class="mobile-list" style="margin-bottom: 16px;">
+        {% for mt in all_meeting_types %}
+        <div class="mobile-item-card">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px;">
+            <strong>{{ mt.title }}</strong>
+            <div style="display: flex; gap: 6px;">
+              <span class="badge mono">{{ mt.duration_minutes }} min</span>
+              {% if mt.active %}
+              <span class="badge badge-success">Active</span>
+              {% else %}
+              <span class="badge">Paused</span>
+              {% endif %}
+            </div>
+          </div>
+          <div class="copy-bar" style="margin-bottom: 10px;">
+            <a class="mono" style="font-size: 12px;" href="/{{ mt.slug }}" target="_blank" rel="noopener">{{ mt.short_url }}</a>
+            <button type="button" class="btn btn-sm" data-copy="{{ mt.full_url }}">Copy</button>
+          </div>
+          <div class="grid-2" style="gap: 8px; grid-template-columns: 1fr 1fr;">
+            <form method="post" action="/admin/meeting-types/{{ mt.id }}/toggle" style="margin: 0;">
+              <button type="submit" class="btn btn-sm btn-full">{% if mt.active %}Pause{% else %}Enable{% endif %}</button>
+            </form>
+            <form method="post" action="/admin/meeting-types/{{ mt.id }}/delete" style="margin: 0;">
+              <button type="submit" class="btn btn-sm btn-danger btn-full">Delete</button>
+            </form>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+
+      <form method="post" action="/admin/meeting-types" style="padding-top: 14px; border-top: 1px solid var(--outline-variant);">
+        <div class="grid-2" style="gap: 12px;">
+          <div class="field" style="margin: 0;">
+            <label for="mt_slug">Slug (URL path, e.g. 15m, 60m, intro)</label>
+            <input id="mt_slug" name="slug" type="text" required placeholder="15m">
+          </div>
+          <div class="field" style="margin: 0;">
+            <label for="mt_title">Title</label>
+            <input id="mt_title" name="title" type="text" required placeholder="Quick Intro Call">
+          </div>
+          <div class="field" style="margin: 0;">
+            <label for="mt_duration">Duration (minutes)</label>
+            <input id="mt_duration" name="duration_minutes" type="number" required value="15" min="10" max="240" step="5">
+          </div>
+          <div class="field" style="margin: 0;">
+            <label for="mt_location">Location Label</label>
+            <input id="mt_location" name="location_label" type="text" value="Google Meet / Auto-Jitsi">
+          </div>
+        </div>
+        <div class="field" style="margin-top: 12px;">
+          <label for="mt_desc">Description (optional)</label>
+          <input id="mt_desc" name="description" type="text" placeholder="Short description shown on the guest booking page">
+        </div>
+        <button type="submit" class="btn btn-primary">Save Meeting Type</button>
+      </form>
     </section>
   </main>
 

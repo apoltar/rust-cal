@@ -36,6 +36,9 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/logout", post(logout_submit))
         .route("/admin", get(admin_bookings_page))
         .route("/admin/links", post(admin_create_burn_link))
+        .route("/admin/meeting-types", post(admin_upsert_meeting_type))
+        .route("/admin/meeting-types/:id/toggle", post(admin_toggle_meeting_type))
+        .route("/admin/meeting-types/:id/delete", post(admin_delete_meeting_type))
         .route("/admin/bookings/:id/cancel", post(admin_cancel_booking))
         .route("/admin/calendars", get(admin_calendars_page))
         .route("/admin/calendars/simple", post(admin_save_simple))
@@ -78,17 +81,25 @@ async fn serve_js() -> impl IntoResponse {
 }
 
 async fn root_redirect(State(state): State<AppState>) -> Redirect {
-    let initialized = state
+    let (initialized, default_slug) = state
         .db
         .lock()
         .ok()
-        .and_then(|db| db.get_settings().ok())
-        .map(|s| s.initialized)
-        .unwrap_or(false);
+        .map(|db| {
+            let init = db.get_settings().map(|s| s.initialized).unwrap_or(false);
+            let slug = db
+                .list_meeting_types()
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|m| m.slug)
+                .unwrap_or_else(|| "30m".to_string());
+            (init, slug)
+        })
+        .unwrap_or((false, "30m".to_string()));
     if !initialized {
         Redirect::to("/setup")
     } else {
-        Redirect::to("/30m")
+        Redirect::to(&format!("/{default_slug}"))
     }
 }
 
@@ -911,6 +922,7 @@ async fn booking_cancel_guest(
 #[derive(Deserialize, Default)]
 struct AdminFlashQuery {
     flash: Option<String>,
+    err: Option<String>,
     copy: Option<String>,
     new_token: Option<String>,
 }
@@ -939,14 +951,27 @@ struct MeetingTypeOptionVm {
     duration_minutes: i64,
 }
 
+struct MeetingTypeRowVm {
+    id: i64,
+    slug: String,
+    title: String,
+    duration_minutes: i64,
+    description: String,
+    active: bool,
+    short_url: String,
+    full_url: String,
+}
+
 #[derive(Template)]
 #[template(path = "admin_bookings.html")]
 struct AdminBookingsTemplate {
     host_label: String,
     flash: String,
+    flash_error: String,
     flash_copy_url: String,
     public_booking_url: String,
     meeting_types: Vec<MeetingTypeOptionVm>,
+    all_meeting_types: Vec<MeetingTypeRowVm>,
     burn_links: Vec<BurnLinkVm>,
     bookings: Vec<BookingRowVm>,
 }
@@ -960,7 +985,7 @@ async fn admin_bookings_page(
         return Redirect::to("/admin/login").into_response();
     }
 
-    let (settings, mts, links, bookings) = {
+    let (settings, mts, all_mts, links, bookings) = {
         let db = match state.db.lock() {
             Ok(d) => d,
             Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
@@ -968,6 +993,7 @@ async fn admin_bookings_page(
         (
             db.get_settings().expect("settings"),
             db.list_meeting_types().unwrap_or_default(),
+            db.list_all_meeting_types().unwrap_or_default(),
             db.list_burn_links(20).unwrap_or_default(),
             db.list_bookings(false, 50).unwrap_or_default(),
         )
@@ -1012,7 +1038,7 @@ async fn admin_bookings_page(
         })
         .collect();
 
-    let meeting_types = mts
+    let meeting_types: Vec<MeetingTypeOptionVm> = mts
         .into_iter()
         .map(|m| MeetingTypeOptionVm {
             slug: m.slug,
@@ -1021,15 +1047,133 @@ async fn admin_bookings_page(
         })
         .collect();
 
+    let all_meeting_types: Vec<MeetingTypeRowVm> = all_mts
+        .into_iter()
+        .map(|m| MeetingTypeRowVm {
+            id: m.id,
+            short_url: format!("{host_domain}/{}", m.slug),
+            full_url: format!("{base}/{}", m.slug),
+            slug: m.slug,
+            title: m.title,
+            duration_minutes: m.duration_minutes,
+            description: m.description,
+            active: m.active,
+        })
+        .collect();
+
+    let default_slug = meeting_types
+        .first()
+        .map(|m| m.slug.as_str())
+        .unwrap_or("30m");
+
     render_html(AdminBookingsTemplate {
         host_label: format!("{} · {host_domain}", settings.host_name),
         flash: q.flash.unwrap_or_default(),
+        flash_error: q.err.unwrap_or_default(),
         flash_copy_url: q.copy.unwrap_or_default(),
-        public_booking_url: format!("{base}/30m"),
+        public_booking_url: format!("{base}/{default_slug}"),
         meeting_types,
+        all_meeting_types,
         burn_links,
         bookings: booking_rows,
     })
+}
+
+#[derive(Deserialize)]
+struct UpsertMeetingTypeForm {
+    slug: String,
+    title: String,
+    duration_minutes: i64,
+    #[serde(default)]
+    location_label: String,
+    #[serde(default)]
+    description: String,
+}
+
+async fn admin_upsert_meeting_type(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UpsertMeetingTypeForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let res = {
+        let db = match state.db.lock() {
+            Ok(d) => d,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
+        };
+        let settings = db.get_settings().expect("settings");
+        db.upsert_meeting_type(
+            &form.slug,
+            &form.title,
+            form.duration_minutes,
+            &form.location_label,
+            &form.description,
+        )
+        .map(|mt| {
+            let url = format!(
+                "{}/{}",
+                settings.public_base_url.trim_end_matches('/'),
+                mt.slug
+            );
+            (mt, url)
+        })
+    };
+
+    match res {
+        Ok((mt, url)) => Redirect::to(&format!(
+            "/admin?flash={}&copy={}",
+            urlencoding::encode(&format!(
+                "Meeting type '/{}' ({} min) saved.",
+                mt.slug, mt.duration_minutes
+            )),
+            urlencoding::encode(&url)
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!("/admin?err={}", urlencoding::encode(&err)))
+            .into_response(),
+    }
+}
+
+async fn admin_toggle_meeting_type(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let res = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| db.toggle_meeting_type(id));
+    match res {
+        Ok(()) => Redirect::to("/admin?flash=Meeting+type+status+updated.").into_response(),
+        Err(err) => Redirect::to(&format!("/admin?err={}", urlencoding::encode(&err)))
+            .into_response(),
+    }
+}
+
+async fn admin_delete_meeting_type(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let res = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| db.delete_meeting_type(id));
+    match res {
+        Ok(()) => Redirect::to("/admin?flash=Meeting+type+deleted.").into_response(),
+        Err(err) => Redirect::to(&format!("/admin?err={}", urlencoding::encode(&err)))
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1538,6 +1682,11 @@ async fn admin_mcp_page(
             name: "reschedule_booking",
             description: "Moves an existing booking and dispatches updated .ics invites.",
             example: "\"Move Dmitry's sync to 16:30\"",
+        },
+        McpToolVm {
+            name: "upsert_meeting_type",
+            description: "Creates or updates a meeting type (/15m, /60m, /intro).",
+            example: "\"Create a 15-min Quick Intro meeting type at /15m\"",
         },
     ];
 

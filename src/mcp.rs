@@ -161,6 +161,21 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["reference_or_id", "new_start_rfc3339"]
             }
+        },
+        {
+            "name": "upsert_meeting_type",
+            "description": "Creates or updates a meeting type (e.g. /15m, /60m, /intro) with custom duration and title.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "URL slug like '15m', '60m', or 'intro'" },
+                    "title": { "type": "string", "description": "Display title shown to invitees" },
+                    "duration_minutes": { "type": "integer", "minimum": 10, "maximum": 240 },
+                    "location_label": { "type": "string", "description": "Badge label, defaults to 'Google Meet / Auto-Jitsi'" },
+                    "description": { "type": "string", "description": "Optional meeting description" }
+                },
+                "required": ["slug", "title", "duration_minutes"]
+            }
         }
     ])
 }
@@ -431,6 +446,57 @@ fn execute_tool(
             }
 
             Ok(serde_json::to_string_pretty(&updated).unwrap_or_default())
+        }
+        "upsert_meeting_type" => {
+            if !has_scope(granted_scopes, "write:bookings") {
+                return Err((-32003, "Missing required scope: write:bookings".to_string()));
+            }
+            let slug = args
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "slug is required".to_string()))?;
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "title is required".to_string()))?;
+            let duration = args
+                .get("duration_minutes")
+                .and_then(|v| v.as_i64())
+                .ok_or((-32602, "duration_minutes is required".to_string()))?;
+            let location_label = args
+                .get("location_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Google Meet / Auto-Jitsi");
+            let description = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| (-32603, "db lock error".to_string()))?;
+            let settings = db
+                .get_settings()
+                .map_err(|e| (-32603, e.to_string()))?;
+            let mt = db
+                .upsert_meeting_type(slug, title, duration, location_label, description)
+                .map_err(|e| (-32602, e))?;
+            let public_url = format!(
+                "{}/{}",
+                settings.public_base_url.trim_end_matches('/'),
+                mt.slug
+            );
+            Ok(serde_json::to_string_pretty(&json!({
+                "id": mt.id,
+                "slug": mt.slug,
+                "title": mt.title,
+                "duration_minutes": mt.duration_minutes,
+                "location_label": mt.location_label,
+                "description": mt.description,
+                "public_url": public_url
+            }))
+            .unwrap_or_default())
         }
         _ => Err((-32601, format!("Unknown tool: {name}"))),
     }
