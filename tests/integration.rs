@@ -2109,6 +2109,64 @@ async fn security_http_controls_setup_lockout_csrf_headers_mcp_flash_and_turnsti
         .unwrap();
     assert_eq!(r_bad_origin.status(), 403);
 
+    // Same-origin admin POST with real Origin succeeds
+    let r_same_origin_refresh = client
+        .post(format!("{base}/admin/calendars/refresh-all"))
+        .header("cookie", &cookie_hdr)
+        .header("origin", "https://meet.example.com")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[("csrf_token", csrf_tok.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert!(r_same_origin_refresh.status().is_redirection());
+
+    // Privacy/VPN browser same-origin POST sending Origin: null + Sec-Fetch-Site: same-origin succeeds
+    let r_null_same_origin = client
+        .post(format!("{base}/admin/availability/overrides"))
+        .header("cookie", &cookie_hdr)
+        .header("origin", "null")
+        .header("sec-fetch-site", "same-origin")
+        .form(&[
+            ("csrf_token", csrf_tok.as_str()),
+            ("date", "2027-02-15"),
+            ("all_day", "1"),
+            ("title", "Offsite"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert!(r_null_same_origin.status().is_redirection());
+    assert!(r_null_same_origin
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("Date+override+added"));
+
+    // Sandboxed cross-site iframe (Origin: null + Sec-Fetch-Site: cross-site) and missing Sec-Fetch-Site remain blocked
+    let r_null_cross = client
+        .post(format!("{base}/admin/calendars/refresh-all"))
+        .header("cookie", &cookie_hdr)
+        .header("origin", "null")
+        .header("sec-fetch-site", "cross-site")
+        .form(&[("csrf_token", csrf_tok.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_null_cross.status(), 403);
+
+    let r_null_no_sfs = client
+        .post(format!("{base}/admin/calendars/refresh-all"))
+        .header("cookie", &cookie_hdr)
+        .header("origin", "null")
+        .form(&[("csrf_token", csrf_tok.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_null_no_sfs.status(), 403);
+
     // Valid CSRF creates MCP token WITHOUT leaking raw token in Location query string
     let r_mcp_create = client
         .post(format!("{base}/admin/mcp/tokens"))
@@ -2191,7 +2249,7 @@ async fn security_http_controls_setup_lockout_csrf_headers_mcp_flash_and_turnsti
             .unwrap()
             .to_str()
             .unwrap(),
-        "no-referrer"
+        "same-origin"
     );
     let clip_html = r_clip.text().await.unwrap();
     assert!(!clip_html.contains("data-auto-copy="));

@@ -178,7 +178,7 @@ async fn security_headers_middleware(
         .or_insert_with(|| HeaderValue::from_static("DENY"));
     headers
         .entry(HeaderName::from_static("referrer-policy"))
-        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+        .or_insert_with(|| HeaderValue::from_static("same-origin"));
     headers
         .entry(HeaderName::from_static("permissions-policy"))
         .or_insert_with(|| HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
@@ -5008,34 +5008,65 @@ fn request_is_https(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 fn is_same_origin_request(headers: &HeaderMap, public_base_url: &str) -> bool {
-    if let Some(sfs) = headers
+    let sfs = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
-    {
-        let val = sfs.trim().to_ascii_lowercase();
+        .map(|v| v.trim().to_ascii_lowercase());
+
+    if let Some(ref val) = sfs {
         if val != "same-origin" && val != "none" {
             return false;
         }
     }
+
     if let Some(origin_raw) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
-        let Ok(origin_url) = reqwest::Url::parse(origin_raw.trim()) else {
+        let trimmed_origin = origin_raw.trim();
+        if trimmed_origin.eq_ignore_ascii_case("null") {
+            // Browsers send `Origin: null` on same-origin form POSTs when a strict referrer policy
+            // or privacy/VPN extension is active, while still setting `Sec-Fetch-Site: same-origin`.
+            // Cross-site sandboxed iframes send `Sec-Fetch-Site: cross-site` and remain blocked.
+            return sfs.as_deref() == Some("same-origin");
+        }
+
+        let Ok(origin_url) = reqwest::Url::parse(trimmed_origin) else {
             return false;
         };
         let Some(origin_host) = origin_url.host_str() else {
             return false;
         };
         let origin_port = origin_url.port_or_known_default();
+        let is_local_origin = matches!(
+            origin_host.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "::1" | "[::1]"
+        );
+        if public_base_url.trim().starts_with("https://")
+            && !is_local_origin
+            && !origin_url.scheme().eq_ignore_ascii_case("https")
+        {
+            return false;
+        }
+
+        let host_header_matches = |raw_host: &str| -> bool {
+            reqwest::Url::parse(&format!("{}://{}", origin_url.scheme(), raw_host.trim()))
+                .ok()
+                .is_some_and(|h_url| {
+                    h_url
+                        .host_str()
+                        .is_some_and(|hh| hh.eq_ignore_ascii_case(origin_host))
+                        && h_url.port_or_known_default() == origin_port
+                })
+        };
 
         let host_matches = headers
             .get(HOST)
             .and_then(|v| v.to_str().ok())
-            .and_then(|h| reqwest::Url::parse(&format!("{}://{}", origin_url.scheme(), h.trim())).ok())
-            .is_some_and(|h_url| {
-                h_url
-                    .host_str()
-                    .is_some_and(|hh| hh.eq_ignore_ascii_case(origin_host))
-                    && h_url.port_or_known_default() == origin_port
-            });
+            .is_some_and(host_header_matches);
+
+        let forwarded_host_matches = headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .is_some_and(host_header_matches);
 
         let public_matches = reqwest::Url::parse(public_base_url.trim())
             .ok()
@@ -5047,7 +5078,7 @@ fn is_same_origin_request(headers: &HeaderMap, public_base_url: &str) -> bool {
                     && p_url.port_or_known_default() == origin_port
             });
 
-        if !host_matches && !public_matches {
+        if !host_matches && !forwarded_host_matches && !public_matches {
             return false;
         }
     }
