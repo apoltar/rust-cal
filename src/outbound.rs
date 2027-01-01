@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use reqwest::Url;
@@ -11,7 +11,11 @@ pub const STATIC_ALLOWED_HOSTS: &[&str] = &[
     "oauth2.googleapis.com",
     "www.googleapis.com",
     "gmail.googleapis.com",
+    "challenges.cloudflare.com",
 ];
+
+pub const MAX_OUTBOUND_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ICS_REDIRECTS: usize = 3;
 
 #[derive(Clone)]
 pub struct OutboundClient {
@@ -45,6 +49,7 @@ impl OutboundClient {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("RustCal/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("failed to build reqwest client");
@@ -66,6 +71,9 @@ impl OutboundClient {
             hosts.push("oauth2.googleapis.com".to_string());
             hosts.push("www.googleapis.com".to_string());
             hosts.push("gmail.googleapis.com".to_string());
+        }
+        if settings.turnstile_active() {
+            hosts.push("challenges.cloudflare.com".to_string());
         }
         let mut ics_candidates: Vec<&str> = Vec::new();
         if !settings.ics_busy_url.is_empty() {
@@ -163,20 +171,56 @@ impl OutboundClient {
         settings: &Settings,
         purpose: &str,
     ) -> Result<(u16, String, String), OutboundError> {
-        let parsed = self.check_url_allowed(url_str, settings, None, purpose)?;
-        let host = parsed.host_str().unwrap_or("unknown").to_lowercase();
-        let resp = self
-            .client
-            .get(parsed)
-            .send()
-            .await
-            .map_err(|e| OutboundError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| OutboundError::Http(e.to_string()))?;
-        Ok((status, body, host))
+        let mut current = self.check_url_allowed(url_str, settings, None, purpose)?;
+
+        for hop in 0..=MAX_ICS_REDIRECTS {
+            let host = current.host_str().unwrap_or("unknown").to_lowercase();
+            let port = current.port_or_known_default().unwrap_or(443);
+
+            let resp = if STATIC_ALLOWED_HOSTS.contains(&host.as_str()) {
+                self.client
+                    .get(current.clone())
+                    .send()
+                    .await
+                    .map_err(|e| OutboundError::Http(e.to_string()))?
+            } else {
+                let verified_addrs = resolve_and_verify_public_host(&host, port).await?;
+                let pinned = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(12))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .user_agent(concat!("RustCal/", env!("CARGO_PKG_VERSION")))
+                    .resolve_to_addrs(&host, &verified_addrs)
+                    .build()
+                    .map_err(|e| OutboundError::Http(e.to_string()))?;
+                pinned
+                    .get(current.clone())
+                    .send()
+                    .await
+                    .map_err(|e| OutboundError::Http(e.to_string()))?
+            };
+
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_ICS_REDIRECTS {
+                    return Err(OutboundError::Http("Too many redirects".to_string()));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| OutboundError::Http("Redirect missing Location".to_string()))?;
+                let next_url = current
+                    .join(loc)
+                    .map_err(|_| OutboundError::InvalidUrl(loc.to_string()))?;
+                current = self.check_url_allowed(next_url.as_str(), settings, None, purpose)?;
+                continue;
+            }
+
+            let body = read_body_limited(resp, MAX_OUTBOUND_BODY_BYTES).await?;
+            return Ok((status, body, host));
+        }
+
+        Err(OutboundError::Http("Too many redirects".to_string()))
     }
 
     pub async fn post_json(
@@ -198,10 +242,7 @@ impl OutboundClient {
             .await
             .map_err(|e| OutboundError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| OutboundError::Http(e.to_string()))?;
+        let body = read_body_limited(resp, MAX_OUTBOUND_BODY_BYTES).await?;
         Ok((status, body, host))
     }
 
@@ -222,10 +263,7 @@ impl OutboundClient {
             .await
             .map_err(|e| OutboundError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| OutboundError::Http(e.to_string()))?;
+        let body = read_body_limited(resp, MAX_OUTBOUND_BODY_BYTES).await?;
         Ok((status, body, host))
     }
 
@@ -246,10 +284,7 @@ impl OutboundClient {
             .await
             .map_err(|e| OutboundError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| OutboundError::Http(e.to_string()))?;
+        let body = read_body_limited(resp, MAX_OUTBOUND_BODY_BYTES).await?;
         Ok((status, body, host))
     }
 
@@ -272,10 +307,7 @@ impl OutboundClient {
             .await
             .map_err(|e| OutboundError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| OutboundError::Http(e.to_string()))?;
+        let body = read_body_limited(resp, MAX_OUTBOUND_BODY_BYTES).await?;
         Ok((status, body, host))
     }
 
@@ -296,33 +328,140 @@ impl OutboundClient {
             .await
             .map_err(|e| OutboundError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| OutboundError::Http(e.to_string()))?;
+        let body = read_body_limited(resp, MAX_OUTBOUND_BODY_BYTES).await?;
         Ok((status, body, host))
     }
 }
 
+async fn read_body_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, OutboundError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(OutboundError::Http(format!(
+                "Response body exceeded {} MB security limit",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| OutboundError::Http(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(OutboundError::Http(format!(
+                "Response body exceeded {} MB security limit",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+pub async fn resolve_and_verify_public_host(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, OutboundError> {
+    let lower = host.trim().to_ascii_lowercase();
+    if is_private_or_loopback(&lower) {
+        return Err(OutboundError::HostDenied(lower));
+    }
+    let bare = lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if is_non_global_ip(ip) {
+            return Err(OutboundError::HostDenied(lower));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|e| OutboundError::Http(format!("DNS lookup failed for {bare}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(OutboundError::HostDenied(format!(
+            "No DNS addresses for {bare}"
+        )));
+    }
+    for addr in &addrs {
+        if is_non_global_ip(addr.ip()) {
+            return Err(OutboundError::HostDenied(format!(
+                "{bare} resolved to non-public IP {}",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(addrs)
+}
+
+pub fn is_non_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
+            let is_zero_net = oct[0] == 0;
+            let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+            let is_reserved = oct[0] >= 240;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_zero_net
+                || is_benchmark
+                || is_reserved
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            if seg[0..6] == [0, 0, 0, 0, 0, 0] && !(seg[6] == 0 && (seg[7] == 0 || seg[7] == 1)) {
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return is_non_global_ip(IpAddr::V4(v4));
+            }
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_doc
+        }
+    }
+}
+
 pub fn is_private_or_loopback_host(host: &str) -> bool {
-    is_private_or_loopback(&host.to_lowercase())
+    is_private_or_loopback(&host.trim().to_ascii_lowercase())
 }
 
 fn is_private_or_loopback(host: &str) -> bool {
-    if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if bare.is_empty()
+        || bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || bare.ends_with(".internal")
+        || bare.ends_with(".home.arpa")
+    {
         return true;
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-            }
-            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-        };
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return is_non_global_ip(ip);
     }
-    false
+    // Reject single-label hostnames (e.g. "metadata", "redis", "postgres")
+    !bare.contains('.')
 }

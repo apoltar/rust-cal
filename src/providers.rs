@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -128,7 +129,11 @@ pub async fn refresh_ics_busy_cache(state: &AppState) -> Result<usize, String> {
         Ok(res) => res,
         Err(err) => {
             if let Ok(db) = state.db.lock() {
-                let _ = db.record_outbound_audit(&settings.ics_busy_url, "ics_busy_sync", false, 0);
+                let host_only = reqwest::Url::parse(&settings.ics_busy_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_lowercase))
+                    .unwrap_or_else(|| "invalid-url".to_string());
+                let _ = db.record_outbound_audit(&host_only, "ics_busy_sync", false, 0);
             }
             return Err(err.to_string());
         }
@@ -360,7 +365,11 @@ pub async fn refresh_single_calendar_source(
             Ok(res) => res,
             Err(err) => {
                 if let Ok(db) = state.db.lock() {
-                    let _ = db.record_outbound_audit(&src.ics_url, "ics_busy_sync", false, 0);
+                    let host_only = reqwest::Url::parse(&src.ics_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_lowercase))
+                        .unwrap_or_else(|| "invalid-url".to_string());
+                    let _ = db.record_outbound_audit(&host_only, "ics_busy_sync", false, 0);
                 }
                 return Err(err.to_string());
             }
@@ -464,8 +473,20 @@ pub fn trigger_external_busy_refresh_background(state: &AppState, max_age: std::
 }
 
 /// Ensures external calendar busy blocks are refreshed if older than `max_age`.
-/// Fails soft on network hiccups, falling back to cached busy blocks.
+/// Uses a single-flight async lock so concurrent booking requests coalesce instead of flooding external APIs.
 pub async fn ensure_external_busy_fresh(state: &AppState, max_age: std::time::Duration) {
+    if !max_age.is_zero() {
+        if let Ok(guard) = state.last_external_sync.lock() {
+            if let Some(last) = *guard {
+                if last.elapsed() < max_age {
+                    return;
+                }
+            }
+        }
+    }
+
+    let _sync_guard = state.external_sync_lock.lock().await;
+
     if !max_age.is_zero() {
         if let Ok(guard) = state.last_external_sync.lock() {
             if let Some(last) = *guard {
@@ -952,6 +973,7 @@ pub async fn dispatch_notifications(
                 None
             };
             let _ = send_smtp_invite(
+                &state,
                 &settings,
                 wt_email_opt,
                 addr,
@@ -1115,6 +1137,7 @@ pub async fn send_test_owner_email(state: &AppState) -> Result<String, String> {
 
     if !settings.smtp_url.is_empty() {
         send_smtp_invite(
+            state,
             &settings,
             wt_email,
             &owner_email,
@@ -1162,7 +1185,68 @@ pub async fn send_test_owner_email(state: &AppState) -> Result<String, String> {
     )
 }
 
+/// Canonical Cloudflare Turnstile server-side Siteverify verification.
+/// Fails closed on network errors, non-2xx responses, invalid JSON, action/hostname mismatches, or replays.
+pub async fn verify_turnstile_token(
+    state: &AppState,
+    settings: &Settings,
+    token: &str,
+    remote_ip: Option<IpAddr>,
+    expected_action: &str,
+) -> Result<(), String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("Missing or invalid Turnstile token".to_string());
+    }
+    let expected_hostnames = settings.expected_turnstile_hostnames();
+    if expected_hostnames.is_empty() {
+        return Err("No expected Turnstile hostnames configured".to_string());
+    }
+    if state.security.is_turnstile_token_used(trimmed) {
+        return Err("Turnstile token already redeemed".to_string());
+    }
+
+    let secret = settings.turnstile_secret_key.trim();
+    let ip_str = remote_ip.map(|ip| ip.to_string());
+    let mut form: Vec<(&str, &str)> = vec![("secret", secret), ("response", trimmed)];
+    if let Some(ref ip_s) = ip_str {
+        form.push(("remoteip", ip_s.as_str()));
+    }
+
+    let (status, body, host) = state
+        .outbound
+        .post_form(
+            "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+            settings,
+            &form,
+            "turnstile_siteverify",
+        )
+        .await
+        .map_err(|e| format!("Turnstile siteverify request failed: {e}"))?;
+
+    if let Ok(db) = state.db.lock() {
+        let _ = db.record_outbound_audit(&host, "turnstile_siteverify", true, status);
+    }
+
+    if !(200..300).contains(&status) {
+        return Err(format!("Turnstile siteverify HTTP {status}"));
+    }
+
+    crate::security::validate_turnstile_siteverify_response(
+        &body,
+        expected_action,
+        &expected_hostnames,
+    )?;
+
+    if !state.security.mark_turnstile_token_used(trimmed) {
+        return Err("Turnstile token already redeemed".to_string());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_smtp_invite(
+    state: &AppState,
     settings: &Settings,
     write_target_email: Option<&str>,
     to_addr: &str,
@@ -1171,6 +1255,26 @@ async fn send_smtp_invite(
     text_body: &str,
     ics_opt: Option<(&str, &str)>,
 ) -> Result<(), String> {
+    let parsed_smtp = reqwest::Url::parse(settings.smtp_url.trim())
+        .map_err(|_| "Invalid SMTP URL".to_string())?;
+    let scheme = parsed_smtp.scheme();
+    if scheme != "smtp" && scheme != "smtps" {
+        return Err("SMTP URL must use smtp:// or smtps://".to_string());
+    }
+    let smtp_host = parsed_smtp
+        .host_str()
+        .ok_or_else(|| "SMTP URL missing host".to_string())?
+        .to_ascii_lowercase();
+    let smtp_port = parsed_smtp
+        .port()
+        .unwrap_or(if scheme == "smtps" { 465 } else { 587 });
+    if let Err(err) = crate::outbound::resolve_and_verify_public_host(&smtp_host, smtp_port).await {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_outbound_audit(&smtp_host, "smtp_email", false, 0);
+        }
+        return Err(format!("SMTP host denied by security policy: {err}"));
+    }
+
     let fallback_from = effective_owner_email(settings, write_target_email);
     let from_str = if settings.smtp_from.trim().is_empty() {
         fallback_from.as_str()
@@ -1190,8 +1294,20 @@ async fn send_smtp_invite(
         AsyncSmtpTransport::<Tokio1Executor>::from_url(&settings.smtp_url)
             .map_err(|e| e.to_string())?
             .build();
-    mailer.send(email).await.map_err(|e| e.to_string())?;
-    Ok(())
+    match mailer.send(email).await {
+        Ok(_) => {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.record_outbound_audit(&smtp_host, "smtp_email", true, 250);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.record_outbound_audit(&smtp_host, "smtp_email", true, 550);
+            }
+            Err(e.to_string())
+        }
+    }
 }
 
 pub fn google_oauth_authorize_url(settings: &Settings, state_nonce: &str) -> String {

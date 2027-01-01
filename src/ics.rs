@@ -8,6 +8,7 @@ use chrono_tz::Tz;
 use crate::db::{Booking, MeetingType, Settings};
 
 const MAX_RRULE_PERIODS: usize = 25_000;
+const MAX_ICS_VEVENTS: usize = 2_500;
 
 pub fn generate_booking_ics(
     booking: &Booking,
@@ -17,15 +18,16 @@ pub fn generate_booking_ics(
 ) -> String {
     let method = if cancelled { "CANCEL" } else { "REQUEST" };
     let status = if cancelled { "CANCELLED" } else { "CONFIRMED" };
-    let uid = format!("{}@rustcal", booking.reference);
+    let safe_ref = sanitize_ics_mailto(&booking.reference);
+    let uid = format!("{safe_ref}@rustcal");
     let dtstamp = Utc::now().format("%Y%m%dT%H%M%SZ");
     let dtstart = booking.start_utc.format("%Y%m%dT%H%M%SZ");
     let dtend = booking.end_utc.format("%Y%m%dT%H%M%SZ");
 
     let summary = escape_ics(&format!("{} — {}", meeting.title, booking.guest_name));
-    let mut desc = format!("Meeting with {}", settings.host_name);
+    let mut desc = format!("Meeting with {}", escape_ics(&settings.host_name));
     if !booking.video_url.is_empty() {
-        desc.push_str(&format!("\\nJoin: {}", booking.video_url));
+        desc.push_str(&format!("\\nJoin: {}", escape_ics(&booking.video_url)));
     }
     if !booking.topic.is_empty() {
         desc.push_str(&format!("\\nTopic: {}", escape_ics(&booking.topic)));
@@ -33,16 +35,17 @@ pub fn generate_booking_ics(
     let manage_url = format!(
         "{}/b/{}",
         settings.public_base_url.trim_end_matches('/'),
-        booking.manage_token
+        sanitize_ics_mailto(&booking.manage_token)
     );
-    desc.push_str(&format!("\\nManage: {manage_url}"));
+    desc.push_str(&format!("\\nManage: {}", escape_ics(&manage_url)));
 
     let location = escape_ics(&booking.video_url);
     let organizer_email = if settings.host_email.is_empty() {
-        "noreply@rustcal.local"
+        "noreply@rustcal.local".to_string()
     } else {
-        settings.host_email.as_str()
+        sanitize_ics_mailto(&settings.host_email)
     };
+    let attendee_email = sanitize_ics_mailto(&booking.guest_email);
 
     format!(
         "BEGIN:VCALENDAR\r\n\
@@ -59,14 +62,13 @@ pub fn generate_booking_ics(
          DESCRIPTION:{desc}\r\n\
          LOCATION:{location}\r\n\
          ORGANIZER;CN={}:mailto:{organizer_email}\r\n\
-         ATTENDEE;CN={};RSVP=TRUE:mailto:{}\r\n\
+         ATTENDEE;CN={};RSVP=TRUE:mailto:{attendee_email}\r\n\
          STATUS:{status}\r\n\
          SEQUENCE:{}\r\n\
          END:VEVENT\r\n\
          END:VCALENDAR\r\n",
         escape_ics(&settings.host_name),
         escape_ics(&booking.guest_name),
-        booking.guest_email,
         if cancelled { 2 } else { 1 }
     )
 }
@@ -184,7 +186,11 @@ pub fn parse_busy_intervals_window(
             current = RawVEvent::default();
         } else if line.eq_ignore_ascii_case("END:VEVENT") {
             if in_event {
-                events.push(std::mem::take(&mut current));
+                if events.len() < MAX_ICS_VEVENTS {
+                    events.push(std::mem::take(&mut current));
+                } else {
+                    current = RawVEvent::default();
+                }
             }
             in_event = false;
         } else if in_event {
@@ -958,8 +964,25 @@ fn extract_tzid(meta: &str) -> Option<&str> {
 }
 
 fn escape_ics(s: &str) -> String {
-    s.replace('\\', "\\\\")
+    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped: String = normalized
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect();
+    stripped
+        .replace('\\', "\\\\")
         .replace('\n', "\\n")
         .replace(',', "\\,")
         .replace(';', "\\;")
+}
+
+fn sanitize_ics_mailto(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !c.is_control()
+                && !matches!(c, ';' | ':' | ',' | '"' | '<' | '>')
+        })
+        .collect()
 }

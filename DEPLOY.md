@@ -38,6 +38,9 @@ WorkingDirectory=/var/lib/rustcal
 Environment="RUSTCAL_BIND=127.0.0.1:3000"
 Environment="RUSTCAL_DB=/var/lib/rustcal/rustcal.db"
 Environment="RUSTCAL_PUBLIC_URL=https://meet.yourdomain.com"
+# Optional: enable Cloudflare Turnstile bot protection for guest slot bookings
+# Environment="RUSTCAL_TURNSTILE_SITE_KEY=0x4AAAAAAA..."
+# Environment="RUSTCAL_TURNSTILE_SECRET=0x4AAAAAAA..."
 ExecStart=/usr/local/bin/rustcal serve
 Restart=always
 RestartSec=3
@@ -79,6 +82,14 @@ docker run -d --name rustcal \
   -e RUSTCAL_PUBLIC_URL=https://meet.yourdomain.com \
   rustcal
 ```
+
+## Bot Protection (Cloudflare Turnstile)
+
+Guest slot booking (`POST /:slug/book`) includes built-in rate limiting, a honeypot, and HMAC form guards by default. To add **Cloudflare Turnstile** verification:
+
+1. Create a Managed Turnstile widget in Cloudflare Dashboard for your booking hostname (`meet.yourdomain.com`).
+2. Either set `RUSTCAL_TURNSTILE_SITE_KEY` and `RUSTCAL_TURNSTILE_SECRET` (or `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET`) in your server environment, **or** configure them directly in `/admin/calendars` under **Bot Protection (Cloudflare Turnstile)**.
+3. First-run `/setup` without `RUSTCAL_ADMIN_PASSWORD` prints a one-time setup token to stderr (`journalctl -u rustcal` or `docker logs rustcal`) to prevent unauthorized initialization.
 
 ## Backups
 SQLite runs in WAL mode. Back up safely with:

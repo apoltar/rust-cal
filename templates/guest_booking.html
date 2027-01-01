@@ -9,6 +9,9 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/{{ asset_v }}/app.css">
   <style>{{ theme_css|safe }}</style>
+  {% if turnstile_enabled %}
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+  {% endif %}
 </head>
 <body class="page-shell guest-page tone-{{ surface_tone }}">
 
@@ -141,21 +144,32 @@
           <input type="hidden" name="guest_timezone" value="{{ guest_timezone }}">
           <input type="hidden" name="burn_token" value="{{ burn_token }}">
           <input type="hidden" name="reschedule_token" value="{{ reschedule_token }}">
+          <input type="hidden" name="form_guard" value="{{ form_guard }}">
+          <div style="position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden;" aria-hidden="true">
+            <label for="website_url_centered">Website</label>
+            <input id="website_url_centered" name="website_url" type="text" tabindex="-1" autocomplete="off" value="">
+          </div>
 
           {% if !is_reschedule %}
           <div class="grid-2" style="gap: 12px;">
             <div class="field">
               <label for="guest_name">Your Name</label>
-              <input id="guest_name" name="guest_name" type="text" required value="{{ prefill_name }}" placeholder="Your name">
+              <input id="guest_name" name="guest_name" type="text" required maxlength="120" value="{{ prefill_name }}" placeholder="Your name">
             </div>
             <div class="field">
               <label for="guest_email">Email Address</label>
-              <input id="guest_email" name="guest_email" type="email" required value="{{ prefill_email }}" placeholder="you@domain.com">
+              <input id="guest_email" name="guest_email" type="email" required maxlength="254" value="{{ prefill_email }}" placeholder="you@domain.com">
             </div>
           </div>
           <div class="field">
             <label for="topic">Agenda / Notes (optional)</label>
-            <textarea id="topic" name="topic" rows="2" placeholder="Share a repo link, agenda, or questions..."></textarea>
+            <textarea id="topic" name="topic" rows="2" maxlength="1000" placeholder="Share a repo link, agenda, or questions..."></textarea>
+          </div>
+          {% endif %}
+
+          {% if turnstile_enabled %}
+          <div class="turnstile-box" style="margin: 10px 0 14px;">
+            <div class="cf-turnstile" data-sitekey="{{ turnstile_site_key }}" data-action="book" data-theme="{{ turnstile_theme }}"></div>
           </div>
           {% endif %}
 
@@ -340,6 +354,11 @@
             <input type="hidden" name="guest_timezone" value="{{ guest_timezone }}">
             <input type="hidden" name="burn_token" value="{{ burn_token }}">
             <input type="hidden" name="reschedule_token" value="{{ reschedule_token }}">
+            <input type="hidden" name="form_guard" value="{{ form_guard }}">
+            <div style="position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden;" aria-hidden="true">
+              <label for="website_url_sidebar">Website</label>
+              <input id="website_url_sidebar" name="website_url" type="text" tabindex="-1" autocomplete="off" value="">
+            </div>
 
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; gap: 8px; flex-wrap: wrap;">
               <h2 class="card-title" style="margin: 0;">Your Details</h2>
@@ -350,21 +369,31 @@
             <div class="grid-2" style="gap: 12px;">
               <div class="field">
                 <label for="guest_name">Your Name</label>
-                <input id="guest_name" name="guest_name" type="text" required value="{{ prefill_name }}" placeholder="Your name">
+                <input id="guest_name" name="guest_name" type="text" required maxlength="120" value="{{ prefill_name }}" placeholder="Your name">
               </div>
               <div class="field">
                 <label for="guest_email">Email Address</label>
-                <input id="guest_email" name="guest_email" type="email" required value="{{ prefill_email }}" placeholder="you@domain.com">
+                <input id="guest_email" name="guest_email" type="email" required maxlength="254" value="{{ prefill_email }}" placeholder="you@domain.com">
               </div>
             </div>
             <div class="studio-submit-row">
               <div class="field" style="margin: 0; flex: 1;">
                 <label for="topic">Agenda / Notes (optional)</label>
-                <input id="topic" name="topic" type="text" placeholder="Share a repo link, agenda, or questions...">
+                <input id="topic" name="topic" type="text" maxlength="1000" placeholder="Share a repo link, agenda, or questions...">
               </div>
               <button type="submit" class="btn btn-primary" style="white-space: nowrap;">Confirm Booking</button>
             </div>
+            {% if turnstile_enabled %}
+            <div class="turnstile-box" style="margin-top: 12px;">
+              <div class="cf-turnstile" data-sitekey="{{ turnstile_site_key }}" data-action="book" data-theme="{{ turnstile_theme }}"></div>
+            </div>
+            {% endif %}
             {% else %}
+            {% if turnstile_enabled %}
+            <div class="turnstile-box" style="margin-bottom: 12px;">
+              <div class="cf-turnstile" data-sitekey="{{ turnstile_site_key }}" data-action="book" data-theme="{{ turnstile_theme }}"></div>
+            </div>
+            {% endif %}
             <button type="submit" class="btn btn-primary">Confirm New Time</button>
             {% endif %}
           </form>
@@ -522,19 +551,30 @@
           <input type="hidden" name="guest_timezone" value="{{ guest_timezone }}">
           <input type="hidden" name="burn_token" value="{{ burn_token }}">
           <input type="hidden" name="reschedule_token" value="{{ reschedule_token }}">
+          <input type="hidden" name="form_guard" value="{{ form_guard }}">
+          <div style="position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden;" aria-hidden="true">
+            <label for="website_url_editorial">Website</label>
+            <input id="website_url_editorial" name="website_url" type="text" tabindex="-1" autocomplete="off" value="">
+          </div>
 
           {% if !is_reschedule %}
           <div class="field">
             <label for="guest_name">Name</label>
-            <input id="guest_name" name="guest_name" type="text" required value="{{ prefill_name }}" placeholder="Your name">
+            <input id="guest_name" name="guest_name" type="text" required maxlength="120" value="{{ prefill_name }}" placeholder="Your name">
           </div>
           <div class="field">
             <label for="guest_email">Email</label>
-            <input id="guest_email" name="guest_email" type="email" required value="{{ prefill_email }}" placeholder="you@domain.com">
+            <input id="guest_email" name="guest_email" type="email" required maxlength="254" value="{{ prefill_email }}" placeholder="you@domain.com">
           </div>
           <div class="field">
             <label for="topic">Topic / Context (optional)</label>
-            <textarea id="topic" name="topic" placeholder="Share a repo link, agenda, or questions..."></textarea>
+            <textarea id="topic" name="topic" maxlength="1000" placeholder="Share a repo link, agenda, or questions..."></textarea>
+          </div>
+          {% endif %}
+
+          {% if turnstile_enabled %}
+          <div class="turnstile-box" style="margin: 10px 0 14px;">
+            <div class="cf-turnstile" data-sitekey="{{ turnstile_site_key }}" data-action="book" data-theme="{{ turnstile_theme }}"></div>
           </div>
           {% endif %}
 

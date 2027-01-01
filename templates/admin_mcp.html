@@ -50,6 +50,7 @@
 
         <h2 class="card-title" style="font-size: 15px; margin-bottom: 10px;">Scoped Bearer Tokens</h2>
         <form method="post" action="/admin/mcp/tokens" style="display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input name="name" type="text" required placeholder="Claude Desktop / Cursor" style="flex: 1; min-width: 140px;">
           <input name="scopes" type="text" value="read:slots,read:bookings,write:burn_links,write:bookings" style="flex: 1.4; min-width: 180px;">
           <button type="submit" class="btn btn-primary btn-sm">Generate Token</button>
@@ -65,6 +66,7 @@
             <div class="mono" style="font-size: 11px; color: var(--on-surface-variant);">Scopes: {{ tok.scopes }}</div>
           </div>
           <form method="post" action="/admin/mcp/tokens/{{ tok.id }}/revoke" style="margin: 0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn btn-sm btn-danger">Revoke</button>
           </form>
         </div>

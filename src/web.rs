@@ -1,23 +1,28 @@
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
 use askama::Template;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, SET_COOKIE,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST,
+    ORIGIN, SET_COOKIE,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::{Form, Json, Router};
+use axum::{Extension, Form, Json, Router};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::db::{
-    avatar_url_from_hash, compute_monogram, decode_image_data_uri, logo_asset_url,
-    sanitize_hex_color, sanitize_hex_color_or, sanitize_topic_color, sha256_hex,
-    wallpaper_url_from_hash, AppearanceV2Update, AvailabilityRule, BookingError, NewBookingRequest,
-    PublicProfileUpdate, Settings, MAX_CALENDAR_SOURCES, TOPIC_COLOR_PRESETS,
+    avatar_url_from_hash, compute_monogram, decode_image_data_uri, hash_password, logo_asset_url,
+    needs_password_rehash, sanitize_guest_text, sanitize_hex_color, sanitize_hex_color_or,
+    sanitize_topic_color, sha256_hex, validate_guest_email, validate_public_base_url,
+    verify_password, wallpaper_url_from_hash, AppearanceV2Update, AvailabilityRule, BookingError,
+    NewBookingRequest, PublicProfileUpdate, Settings, MAX_CALENDAR_SOURCES, TOPIC_COLOR_PRESETS,
 };
 use crate::favicon::{
     brand_apple_touch_icon_bytes, brand_favicon_ico_bytes, render_slot_pills_favicon_svg,
@@ -30,7 +35,12 @@ use crate::providers::{
     google_oauth_authorize_url, provision_meeting, refresh_all_calendar_sources,
     refresh_google_busy_cache, refresh_ics_busy_cache, send_test_owner_email,
     sync_existing_bookings_to_google, trigger_external_busy_refresh_background,
-    verify_and_test_telegram, NotificationKind,
+    verify_and_test_telegram, verify_turnstile_token, NotificationKind,
+};
+use crate::security::{
+    constant_time_eq, derive_admin_csrf_token, derive_cancel_csrf_token, derive_oauth_state,
+    extract_client_ip, issue_booking_form_guard, now_unix_secs, verify_booking_form_guard,
+    verify_oauth_state,
 };
 use crate::slots::{
     build_month_grid, common_timezones, compute_slots_for_date, parse_tz, prev_next_month,
@@ -41,6 +51,13 @@ const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
 const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
 const SESSION_COOKIE: &str = "rustcal_session";
+const OAUTH_STATE_COOKIE: &str = "rustcal_oauth_state";
+const MAX_BOOKING_HORIZON_DAYS: i64 = 120;
+const HTML_CSP: &str = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
+
+#[derive(Clone, Copy, Debug)]
+struct ClientIp(IpAddr);
 
 fn asset_version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
@@ -98,6 +115,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/calendars/notifications", post(admin_save_notifications))
         .route("/admin/calendars/telegram-test", post(admin_test_telegram))
         .route("/admin/calendars/email-test", post(admin_test_email))
+        .route("/admin/calendars/turnstile", post(admin_save_turnstile))
         .route("/admin/calendars/simple", post(admin_save_simple))
         .route("/admin/calendars/advanced", post(admin_save_advanced))
         .route("/admin/calendars/google-refresh", post(admin_refresh_google_busy))
@@ -123,7 +141,142 @@ pub fn router(state: AppState) -> Router {
         .route("/:slug", get(guest_booking_page))
         .route("/:slug/book", post(guest_book_submit))
         .fallback(|| async { (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found") })
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin_csrf_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_middleware,
+        ))
         .with_state(state)
+}
+
+async fn security_headers_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let peer_addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let client_ip = extract_client_ip(req.headers(), peer_addr);
+    let is_https = request_is_https(&state, req.headers());
+    req.extensions_mut().insert(ClientIp(client_ip));
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    if !headers.contains_key(CONTENT_SECURITY_POLICY) {
+        headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(HTML_CSP));
+    }
+    headers
+        .entry(HeaderName::from_static("x-content-type-options"))
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(HeaderName::from_static("x-frame-options"))
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(HeaderName::from_static("referrer-policy"))
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(HeaderName::from_static("permissions-policy"))
+        .or_insert_with(|| HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
+    headers
+        .entry(HeaderName::from_static("cross-origin-opener-policy"))
+        .or_insert_with(|| HeaderValue::from_static("same-origin"));
+    if is_https {
+        headers
+            .entry(HeaderName::from_static("strict-transport-security"))
+            .or_insert_with(|| HeaderValue::from_static("max-age=31536000; includeSubDomains"));
+    }
+    resp
+}
+
+async fn admin_csrf_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() != Method::POST {
+        return next.run(req).await;
+    }
+    let path = req.uri().path().to_string();
+    if !path.starts_with("/admin") || path == "/admin/login" {
+        return next.run(req).await;
+    }
+
+    let client_ip = req
+        .extensions()
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_default();
+
+    let (csrf_secret, public_base_url) = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_settings().ok())
+        .map(|s| (s.csrf_secret, s.public_base_url))
+        .unwrap_or_default();
+
+    if !is_same_origin_request(req.headers(), &public_base_url) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("csrf_origin_denied", &client_ip, &path);
+        }
+        return (StatusCode::FORBIDDEN, "Cross-origin admin request denied").into_response();
+    }
+
+    let Some(raw_session) = extract_cookie(req.headers(), SESSION_COOKIE) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let valid_session = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.validate_admin_session(&raw_session).ok())
+        .unwrap_or(false);
+    if !valid_session {
+        return Redirect::to("/admin/login").into_response();
+    }
+
+    let expected_csrf = derive_admin_csrf_token(&csrf_secret, &raw_session);
+
+    if let Some(hdr_tok) = req
+        .headers()
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+    {
+        if constant_time_eq(hdr_tok.trim().as_bytes(), expected_csrf.as_bytes()) {
+            return next.run(req).await;
+        }
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("csrf_token_denied", &client_ip, &path);
+        }
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
+    let (parts, body) = req.into_parts();
+    let max_bytes = if path == "/admin/appearance" || path == "/admin/public-profile" {
+        16 * 1024 * 1024 + 4096
+    } else {
+        2 * 1024 * 1024 + 4096
+    };
+    let bytes = match axum::body::to_bytes(body, max_bytes).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large").into_response(),
+    };
+
+    let form_tok = extract_form_field_from_bytes(&bytes, "csrf_token").unwrap_or_default();
+    if form_tok.is_empty() || !constant_time_eq(form_tok.as_bytes(), expected_csrf.as_bytes()) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("csrf_token_denied", &client_ip, &path);
+        }
+        return (StatusCode::FORBIDDEN, "Invalid or missing CSRF token").into_response();
+    }
+
+    let restored = Request::from_parts(parts, Body::from(bytes));
+    next.run(restored).await
 }
 
 async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
@@ -194,13 +347,17 @@ async fn serve_favicon_svg() -> impl IntoResponse {
         [
             (CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
             (CACHE_CONTROL, "public, max-age=86400"),
+            (CONTENT_SECURITY_POLICY, SVG_CSP),
         ],
         FAVICON_SVG,
     )
 }
 
 async fn serve_favicon_svg_versioned(Path(ver): Path<String>) -> Response {
-    versioned_static_response(&ver, "image/svg+xml; charset=utf-8", FAVICON_SVG)
+    let mut resp = versioned_static_response(&ver, "image/svg+xml; charset=utf-8", FAVICON_SVG);
+    resp.headers_mut()
+        .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(SVG_CSP));
+    resp
 }
 
 async fn serve_favicon_ico() -> impl IntoResponse {
@@ -231,6 +388,7 @@ async fn serve_dynamic_favicon_svg(Path(spec): Path<String>) -> impl IntoRespons
         [
             (CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
             (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (CONTENT_SECURITY_POLICY, SVG_CSP),
         ],
         svg,
     )
@@ -286,14 +444,7 @@ async fn serve_wallpaper(
     if let Ok(guard) = state.wallpaper_cache.lock() {
         if let Some((ref cached_hash, mime, ref bytes)) = *guard {
             if cached_hash == &hash {
-                return (
-                    [
-                        (CONTENT_TYPE, mime),
-                        (CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                    ],
-                    axum::body::Body::from(bytes.to_vec()),
-                )
-                    .into_response();
+                return binary_asset_response(mime, bytes.to_vec());
             }
         }
     }
@@ -318,14 +469,7 @@ async fn serve_wallpaper(
         *guard = Some((hash, mime, shared.clone()));
     }
 
-    (
-        [
-            (CONTENT_TYPE, mime),
-            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        axum::body::Body::from(shared.to_vec()),
-    )
-        .into_response()
+    binary_asset_response(mime, shared.to_vec())
 }
 
 fn binary_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response {
@@ -337,11 +481,13 @@ fn binary_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response {
         axum::body::Body::from(bytes),
     )
         .into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
     if mime == "image/svg+xml" {
-        resp.headers_mut().insert(
-            CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
-        );
+        resp.headers_mut()
+            .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(SVG_CSP));
     }
     resp
 }
@@ -578,18 +724,24 @@ fn build_tz_options(selected: &str) -> Vec<TzOptionVm> {
     opts
 }
 
+#[derive(Deserialize, Default)]
+struct SetupQuery {
+    token: Option<String>,
+}
+
 #[derive(Template)]
 #[template(path = "setup.html")]
 struct SetupTemplate {
     asset_v: &'static str,
     error: String,
+    setup_token: String,
     host_name: String,
     host_email: String,
     public_base_url: String,
     timezones: Vec<TzOptionVm>,
 }
 
-async fn setup_page(State(state): State<AppState>) -> Response {
+async fn setup_page(State(state): State<AppState>, Query(q): Query<SetupQuery>) -> Response {
     let settings = match state.db.lock().ok().and_then(|db| db.get_settings().ok()) {
         Some(s) => s,
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
@@ -600,6 +752,7 @@ async fn setup_page(State(state): State<AppState>) -> Response {
     render_html(SetupTemplate {
         asset_v: asset_version(),
         error: String::new(),
+        setup_token: q.token.unwrap_or_default(),
         host_name: settings.host_name,
         host_email: settings.host_email,
         public_base_url: settings.public_base_url,
@@ -609,6 +762,8 @@ async fn setup_page(State(state): State<AppState>) -> Response {
 
 #[derive(Deserialize)]
 struct SetupForm {
+    #[serde(default)]
+    setup_token: String,
     host_name: String,
     host_email: String,
     host_timezone: String,
@@ -616,9 +771,114 @@ struct SetupForm {
     password: String,
 }
 
-async fn setup_submit(State(state): State<AppState>, Form(form): Form<SetupForm>) -> Response {
-    let mut response_cookie = String::new();
+async fn setup_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
+    Form(form): Form<SetupForm>,
+) -> Response {
+    let ip_str = client_ip.to_string();
+    if !state.security.check_rate_limit(
+        "setup",
+        &ip_str,
+        5,
+        std::time::Duration::from_secs(15 * 60),
+    ) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("setup_rate_limited", &ip_str, "/setup");
+        }
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            render_html(SetupTemplate {
+                asset_v: asset_version(),
+                error: "Too many setup attempts. Please wait and try again.".to_string(),
+                setup_token: String::new(),
+                host_name: form.host_name,
+                host_email: form.host_email,
+                public_base_url: form.public_base_url,
+                timezones: build_tz_options(&form.host_timezone),
+            }),
+        )
+            .into_response();
+    }
+
+    let initialized = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_settings().ok())
+        .map(|s| s.initialized)
+        .unwrap_or(false);
+    if initialized {
+        return Redirect::to("/admin/login").into_response();
+    }
+
+    if !constant_time_eq(
+        form.setup_token.trim().as_bytes(),
+        state.security.setup_token.as_bytes(),
+    ) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("setup_token_invalid", &ip_str, "/setup");
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            render_html(SetupTemplate {
+                asset_v: asset_version(),
+                error: "Invalid setup token. Check your server startup logs for the one-time setup token.".to_string(),
+                setup_token: String::new(),
+                host_name: form.host_name,
+                host_email: form.host_email,
+                public_base_url: form.public_base_url,
+                timezones: build_tz_options(&form.host_timezone),
+            }),
+        )
+            .into_response();
+    }
+
+    if form.password.len() < 8 {
+        return render_html(SetupTemplate {
+            asset_v: asset_version(),
+            error: "Password must be at least 8 characters.".to_string(),
+            setup_token: form.setup_token,
+            host_name: form.host_name,
+            host_email: form.host_email,
+            public_base_url: form.public_base_url,
+            timezones: build_tz_options(&form.host_timezone),
+        });
+    }
+
+    if let Err(err) = validate_public_base_url(&form.public_base_url) {
+        return render_html(SetupTemplate {
+            asset_v: asset_version(),
+            error: err,
+            setup_token: form.setup_token,
+            host_name: form.host_name,
+            host_email: form.host_email,
+            public_base_url: form.public_base_url,
+            timezones: build_tz_options(&form.host_timezone),
+        });
+    }
+
+    if let Err(err) = validate_guest_email(&form.host_email) {
+        return render_html(SetupTemplate {
+            asset_v: asset_version(),
+            error: err,
+            setup_token: form.setup_token,
+            host_name: form.host_name,
+            host_email: form.host_email,
+            public_base_url: form.public_base_url,
+            timezones: build_tz_options(&form.host_timezone),
+        });
+    }
+
+    let password_plain = form.password.clone();
+    let password_hash = match tokio::task::spawn_blocking(move || hash_password(&password_plain)).await
     {
+        Ok(h) => h,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Hashing error").into_response(),
+    };
+
+    let response_cookie = {
         let db = match state.db.lock() {
             Ok(d) => d,
             Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
@@ -630,35 +890,30 @@ async fn setup_submit(State(state): State<AppState>, Form(form): Form<SetupForm>
         if settings.initialized {
             return Redirect::to("/admin/login").into_response();
         }
-        if form.password.len() < 8 {
+        if let Err(err) = db.complete_setup_with_hash(
+            &form.host_name,
+            &form.host_email,
+            &form.host_timezone,
+            &form.public_base_url,
+            &password_hash,
+        ) {
             return render_html(SetupTemplate {
                 asset_v: asset_version(),
-                error: "Password must be at least 8 characters.".to_string(),
+                error: err,
+                setup_token: form.setup_token,
                 host_name: form.host_name,
                 host_email: form.host_email,
                 public_base_url: form.public_base_url,
                 timezones: build_tz_options(&form.host_timezone),
             });
         }
-        if db
-            .complete_setup(
-                &form.host_name,
-                &form.host_email,
-                &form.host_timezone,
-                &form.public_base_url,
-                &form.password,
-            )
-            .is_err()
-        {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Setup failed").into_response();
-        }
-        if let Ok(session) = db.create_admin_session() {
-            response_cookie = session;
-        }
-    }
+        let _ = db.record_security_audit("setup_completed", &ip_str, "Initial owner setup");
+        db.create_admin_session().unwrap_or_default()
+    };
 
+    let is_https = request_is_https(&state, &headers);
     let mut resp = Redirect::to("/admin").into_response();
-    set_session_cookie(&mut resp, &response_cookie);
+    set_session_cookie(&mut resp, &response_cookie, is_https);
     resp
 }
 
@@ -694,28 +949,104 @@ struct LoginForm {
     password: String,
 }
 
-async fn login_submit(State(state): State<AppState>, Form(form): Form<LoginForm>) -> Response {
+async fn login_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let ip_str = client_ip.to_string();
+    if let Err(wait_secs) = state.security.check_login_allowed(client_ip) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("admin_login_locked", &ip_str, "/admin/login");
+        }
+        let mins = wait_secs.div_ceil(60);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            render_html(LoginTemplate {
+                asset_v: asset_version(),
+                error: format!(
+                    "Too many failed login attempts. Try again in {mins} minute(s)."
+                ),
+            }),
+        )
+            .into_response();
+    }
+
+    let stored_hash = {
+        let db = match state.db.lock() {
+            Ok(d) => d,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
+        };
+        match db.get_settings() {
+            Ok(s) => s.admin_password_hash,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
+        }
+    };
+
+    // Perform Argon2id verification on blocking threadpool OUTSIDE the SQLite mutex
+    let pw_check = form.password.clone();
+    let hash_for_check = stored_hash.clone();
+    let verified = tokio::task::spawn_blocking(move || verify_password(&pw_check, &hash_for_check))
+        .await
+        .unwrap_or(false);
+
+    if !verified {
+        let locked = state.security.record_login_failure(client_ip);
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit(
+                if locked {
+                    "admin_login_lockout_triggered"
+                } else {
+                    "admin_login_failed"
+                },
+                &ip_str,
+                "/admin/login",
+            );
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            render_html(LoginTemplate {
+                asset_v: asset_version(),
+                error: "Invalid admin password.".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    state.security.clear_login_failures(client_ip);
+
+    // Transparently upgrade legacy sha256$ hashes to Argon2id on successful login
+    let upgraded_hash = if needs_password_rehash(&stored_hash) {
+        let pw_upgrade = form.password.clone();
+        tokio::task::spawn_blocking(move || hash_password(&pw_upgrade))
+            .await
+            .ok()
+    } else {
+        None
+    };
+
     let session = {
         let db = match state.db.lock() {
             Ok(d) => d,
             Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
         };
-        match db.verify_admin_password(&form.password) {
-            Ok(true) => db.create_admin_session().ok(),
-            _ => None,
+        if let Some(ref new_h) = upgraded_hash {
+            let _ = db.upgrade_admin_password_hash(new_h);
         }
+        let _ = db.cleanup_expired_admin_sessions();
+        let _ = db.record_security_audit("admin_login_ok", &ip_str, "/admin/login");
+        db.create_admin_session().ok()
     };
 
     match session {
         Some(tok) => {
+            let is_https = request_is_https(&state, &headers);
             let mut resp = Redirect::to("/admin").into_response();
-            set_session_cookie(&mut resp, &tok);
+            set_session_cookie(&mut resp, &tok, is_https);
             resp
         }
-        None => render_html(LoginTemplate {
-            asset_v: asset_version(),
-            error: "Invalid admin password.".to_string(),
-        }),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, "Session error").into_response(),
     }
 }
 
@@ -725,12 +1056,9 @@ async fn logout_submit(State(state): State<AppState>, headers: HeaderMap) -> Res
             let _ = db.delete_admin_session(&tok);
         }
     }
+    let is_https = request_is_https(&state, &headers);
     let mut resp = Redirect::to("/admin/login").into_response();
-    if let Ok(val) = HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
-    )) {
-        resp.headers_mut().append(SET_COOKIE, val);
-    }
+    clear_session_cookie(&mut resp, is_https);
     resp
 }
 
@@ -982,13 +1310,35 @@ struct GuestBookingTemplate {
     prefill_name: String,
     prefill_email: String,
     error: String,
+    form_guard: String,
+    turnstile_enabled: bool,
+    turnstile_site_key: String,
+    turnstile_theme: &'static str,
 }
 
 async fn guest_booking_page(
     State(state): State<AppState>,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Path(slug): Path<String>,
     Query(q): Query<GuestBookingQuery>,
 ) -> Response {
+    if q.t.as_deref().is_some_and(|s| !s.is_empty())
+        || q.reschedule.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        if !state.security.check_rate_limit(
+            "token_lookup",
+            &client_ip.to_string(),
+            30,
+            std::time::Duration::from_secs(60),
+        ) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many requests. Please wait a moment.",
+            )
+                .into_response();
+        }
+    }
+
     trigger_external_busy_refresh_background(&state, std::time::Duration::from_secs(60));
 
     let (settings, meeting, rules, bookings, busy_blocks, burn_link, reschedule_booking) = {
@@ -1006,6 +1356,10 @@ async fn guest_booking_page(
 
         let burn_link = match q.t.as_deref().filter(|s| !s.is_empty()) {
             Some(tok) => match db.get_burn_link_by_token(tok).ok().flatten() {
+                Some(bl) if bl.meeting_slug != meeting.slug => {
+                    return (StatusCode::NOT_FOUND, "Invalid or expired invite link.")
+                        .into_response();
+                }
                 Some(bl) if bl.status == "burned" => {
                     if let Some(bid) = bl.booking_id {
                         if let Ok(Some(existing)) = db.get_booking_by_id(bid) {
@@ -1301,6 +1655,19 @@ async fn guest_booking_page(
     };
     let topic_color = sanitize_topic_color(&meeting.topic_color);
 
+    let turnstile_enabled = settings.turnstile_active();
+    let turnstile_site_key = settings.turnstile_site_key.trim().to_string();
+    let turnstile_theme = if settings.surface_tone == "carbon" {
+        "dark"
+    } else {
+        "light"
+    };
+    let form_guard = issue_booking_form_guard(
+        &state.security.form_secret,
+        &meeting.slug,
+        now_unix_secs(),
+    );
+
     render_html(GuestBookingTemplate {
         asset_v: asset_version(),
         guest_favicon_href,
@@ -1369,6 +1736,10 @@ async fn guest_booking_page(
         prefill_name,
         prefill_email,
         error: q.err.unwrap_or_default(),
+        form_guard,
+        turnstile_enabled,
+        turnstile_site_key,
+        turnstile_theme,
     })
 }
 
@@ -1386,19 +1757,90 @@ struct BookForm {
     guest_email: String,
     #[serde(default)]
     topic: String,
+    #[serde(default)]
+    website_url: String,
+    #[serde(default)]
+    form_guard: String,
+    #[serde(rename = "cf-turnstile-response", default)]
+    cf_turnstile_response: String,
+}
+
+fn redirect_book_err(slug: &str, form: &BookForm, err_msg: &str) -> Response {
+    let mut qs = Vec::new();
+    if !form.burn_token.trim().is_empty() {
+        qs.push(format!("t={}", urlencoding::encode(form.burn_token.trim())));
+    }
+    if !form.reschedule_token.trim().is_empty() {
+        qs.push(format!(
+            "reschedule={}",
+            urlencoding::encode(form.reschedule_token.trim())
+        ));
+    }
+    if !form.guest_timezone.trim().is_empty() {
+        qs.push(format!(
+            "tz={}",
+            urlencoding::encode(form.guest_timezone.trim())
+        ));
+    }
+    qs.push(format!("err={}", urlencoding::encode(err_msg)));
+    Redirect::to(&format!("/{slug}?{}", qs.join("&"))).into_response()
 }
 
 async fn guest_book_submit(
     State(state): State<AppState>,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Path(slug): Path<String>,
     Form(form): Form<BookForm>,
 ) -> Response {
-    ensure_external_busy_fresh(&state, std::time::Duration::ZERO).await;
+    let ip_str = client_ip.to_string();
+
+    // 1. Honeypot bot trap
+    if !form.website_url.trim().is_empty() {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("bot_honeypot", &ip_str, &slug);
+        }
+        return redirect_book_err(&slug, &form, "Booking could not be verified. Please try again.");
+    }
+
+    // 2. Per-IP sliding-window rate limit (max 8 booking submissions per 10 minutes)
+    if !state.security.check_rate_limit(
+        "book_ip",
+        &ip_str,
+        8,
+        std::time::Duration::from_secs(10 * 60),
+    ) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("book_rate_limited", &ip_str, &slug);
+        }
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many booking attempts. Please wait a few minutes and try again.",
+        )
+            .into_response();
+    }
+
+    // 3. Stateless HMAC-signed form token guard (blocks blind stateless POST floods)
+    if !verify_booking_form_guard(
+        &state.security.form_secret,
+        &slug,
+        &form.form_guard,
+        now_unix_secs(),
+        7200,
+    ) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("book_form_guard_invalid", &ip_str, &slug);
+        }
+        return redirect_book_err(
+            &slug,
+            &form,
+            "Booking session expired. Please reload the page and select a time slot.",
+        );
+    }
 
     let start_utc = match DateTime::parse_from_rfc3339(form.slot.trim()) {
         Ok(dt) => dt.with_timezone(&Utc),
         Err(_) => {
-            return Redirect::to(&format!("/{slug}?err=Invalid+time+slot")).into_response();
+            return redirect_book_err(&slug, &form, "Invalid time slot");
         }
     };
 
@@ -1417,23 +1859,165 @@ async fn guest_book_submit(
         (settings, meeting)
     };
 
+    // 4. Cloudflare Turnstile server-side Siteverify (fail-closed when enabled)
+    if settings.turnstile_active() {
+        if let Err(reason) = verify_turnstile_token(
+            &state,
+            &settings,
+            &form.cf_turnstile_response,
+            Some(client_ip),
+            "book",
+        )
+        .await
+        {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.record_security_audit("turnstile_failed", &ip_str, &reason);
+            }
+            return redirect_book_err(
+                &slug,
+                &form,
+                "Bot verification failed. Please complete the Cloudflare Turnstile check and try again.",
+            );
+        }
+    }
+
+    // 5. Validate guest fields & per-email anti-spam relay limit before any external calendar calls
+    let is_reschedule = !form.reschedule_token.trim().is_empty();
+    let clean_tz = form.guest_timezone.trim();
+    if clean_tz.len() > 64 || clean_tz.parse::<chrono_tz::Tz>().is_err() {
+        return redirect_book_err(&slug, &form, "Invalid timezone selected.");
+    }
+
+    let (clean_name, clean_email, clean_topic) = if is_reschedule {
+        (String::new(), String::new(), String::new())
+    } else {
+        let name = sanitize_guest_text(&form.guest_name, 120, true);
+        if name.is_empty() {
+            return redirect_book_err(&slug, &form, "Please enter a valid name and email");
+        }
+        let email = match validate_guest_email(&form.guest_email) {
+            Ok(e) => e,
+            Err(err) => return redirect_book_err(&slug, &form, &err),
+        };
+        let topic = sanitize_guest_text(&form.topic, 1000, false);
+        if !state.security.check_rate_limit(
+            "book_email",
+            &email.to_ascii_lowercase(),
+            3,
+            std::time::Duration::from_secs(60 * 60),
+        ) {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.record_security_audit("book_email_rate_limited", &ip_str, &slug);
+            }
+            return redirect_book_err(
+                &slug,
+                &form,
+                "Too many bookings for this email address. Please try again later.",
+            );
+        }
+        (name, email, topic)
+    };
+
+    // 6. Deduplicated external busy refresh (max once per 30s, only after human & input checks)
+    ensure_external_busy_fresh(&state, std::time::Duration::from_secs(30)).await;
+
+    let now = Utc::now();
+    if start_utc <= now || start_utc > now + Duration::days(MAX_BOOKING_HORIZON_DAYS) {
+        return redirect_book_err(
+            &slug,
+            &form,
+            "Selected time slot is outside the allowed booking window.",
+        );
+    }
+
     let end_utc = start_utc + Duration::minutes(meeting.duration_minutes);
 
+    // 7. Authoritative schedule & slot grid verification via compute_slots_for_date
+    let reschedule_existing_id = {
+        let db = match state.db.lock() {
+            Ok(d) => d,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
+        };
+
+        let existing_booking = if is_reschedule {
+            let Some(existing) = db
+                .get_booking_by_manage_token(form.reschedule_token.trim())
+                .ok()
+                .flatten()
+                .filter(|b| b.status == "confirmed")
+            else {
+                return (StatusCode::NOT_FOUND, "Booking not found").into_response();
+            };
+            Some(existing)
+        } else {
+            None
+        };
+
+        let burn_override = if !form.burn_token.trim().is_empty() {
+            match db.get_burn_link_by_token(form.burn_token.trim()).ok().flatten() {
+                Some(bl) if bl.status == "burned" => {
+                    if let Some(bid) = bl.booking_id {
+                        if let Ok(Some(existing)) = db.get_booking_by_id(bid) {
+                            return Redirect::to(&format!("/b/{}", existing.manage_token))
+                                .into_response();
+                        }
+                    }
+                    return redirect_book_err(&slug, &form, "One-time invite link already used");
+                }
+                Some(bl) if bl.status == "waiting" && bl.meeting_slug == meeting.slug => {
+                    bl.evening_override
+                }
+                _ => return redirect_book_err(&slug, &form, "Invalid or revoked invite link"),
+            }
+        } else {
+            false
+        };
+
+        let rules = db.list_availability_rules().unwrap_or_default();
+        let bookings = db
+            .list_confirmed_bookings_in_range(now - Duration::days(2), now + Duration::days(MAX_BOOKING_HORIZON_DAYS + 2))
+            .unwrap_or_default();
+        let busy_blocks = db
+            .list_busy_blocks_in_range(now - Duration::days(2), now + Duration::days(MAX_BOOKING_HORIZON_DAYS + 2))
+            .unwrap_or_default();
+
+        let host_tz = parse_tz(&settings.host_timezone);
+        let guest_tz = parse_tz(clean_tz);
+        let slot_date = start_utc.with_timezone(&host_tz).date_naive();
+        let ignore_id = existing_booking.as_ref().map(|b| b.id);
+        let valid_slots = compute_slots_for_date(
+            slot_date,
+            host_tz,
+            guest_tz,
+            &rules,
+            &bookings,
+            &busy_blocks,
+            meeting.duration_minutes,
+            settings.buffer_minutes,
+            settings.daily_cap,
+            burn_override,
+            now,
+            ignore_id,
+        );
+        if !valid_slots.iter().any(|s| s.start_utc == start_utc) {
+            return redirect_book_err(
+                &slug,
+                &form,
+                "Selected time slot is outside available hours or no longer open.",
+            );
+        }
+
+        existing_booking.map(|b| b.id)
+    };
+
     // Handle reschedule flow
-    if !form.reschedule_token.trim().is_empty() {
+    if let Some(existing_id) = reschedule_existing_id {
         let updated = {
             let mut db = match state.db.lock() {
                 Ok(d) => d,
                 Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
             };
-            let Some(existing) = db
-                .get_booking_by_manage_token(form.reschedule_token.trim())
-                .ok()
-                .flatten()
-            else {
-                return (StatusCode::NOT_FOUND, "Booking not found").into_response();
-            };
-            db.reschedule_booking_atomic(existing.id, start_utc, end_utc, settings.buffer_minutes)
+            db.reschedule_booking_atomic(existing_id, start_utc, end_utc, settings.buffer_minutes)
         };
 
         return match updated {
@@ -1448,29 +2032,17 @@ async fn guest_book_submit(
                 ));
                 Redirect::to(&format!("/b/{manage}")).into_response()
             }
-            Err(err) => Redirect::to(&format!(
-                "/{slug}?reschedule={}&err={}",
-                form.reschedule_token,
-                urlencoding::encode(&err.to_string())
-            ))
-            .into_response(),
+            Err(err) => redirect_book_err(&slug, &form, &err.to_string()),
         };
-    }
-
-    if form.guest_name.trim().is_empty() || !form.guest_email.contains('@') {
-        return Redirect::to(&format!(
-            "/{slug}?err=Please+enter+a+valid+name+and+email"
-        ))
-        .into_response();
     }
 
     let provisioned = provision_meeting(
         &state,
         &settings,
         &meeting,
-        &form.guest_name,
-        &form.guest_email,
-        &form.topic,
+        &clean_name,
+        &clean_email,
+        &clean_topic,
         start_utc,
         end_utc,
     )
@@ -1490,10 +2062,10 @@ async fn guest_book_submit(
         db.create_booking_atomic(
             NewBookingRequest {
                 meeting_slug: meeting.slug.clone(),
-                guest_name: form.guest_name,
-                guest_email: form.guest_email,
-                guest_timezone: form.guest_timezone,
-                topic: form.topic,
+                guest_name: clean_name,
+                guest_email: clean_email,
+                guest_timezone: clean_tz.to_string(),
+                topic: clean_topic,
                 start_utc,
                 end_utc,
                 video_url: provisioned.video_url,
@@ -1521,11 +2093,7 @@ async fn guest_book_submit(
         Err(BookingError::BurnLinkAlreadyUsed(existing_manage)) if !existing_manage.is_empty() => {
             Redirect::to(&format!("/b/{existing_manage}")).into_response()
         }
-        Err(err) => Redirect::to(&format!(
-            "/{slug}?err={}",
-            urlencoding::encode(&err.to_string())
-        ))
-        .into_response(),
+        Err(err) => redirect_book_err(&slug, &form, &err.to_string()),
     }
 }
 
@@ -1556,12 +2124,22 @@ struct BookingConfirmedTemplate {
     google_cal_url: String,
     is_cancelled: bool,
     from_burn_link: bool,
+    cancel_csrf_token: String,
 }
 
 async fn booking_confirmed_page(
     State(state): State<AppState>,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Path(manage_token): Path<String>,
 ) -> Response {
+    if !state.security.check_rate_limit(
+        "token_lookup",
+        &client_ip.to_string(),
+        30,
+        std::time::Duration::from_secs(60),
+    ) {
+        return (StatusCode::TOO_MANY_REQUESTS, "Too many requests").into_response();
+    }
     let (settings, booking, meeting) = {
         let db = match state.db.lock() {
             Ok(d) => d,
@@ -1620,6 +2198,8 @@ async fn booking_confirmed_page(
     let has_custom_logo = !logo_url.is_empty();
     let show_monogram = !has_custom_logo && settings.monogram_fallback;
 
+    let cancel_csrf_token = derive_cancel_csrf_token(&settings.csrf_secret, &booking.manage_token);
+
     render_html(BookingConfirmedTemplate {
         asset_v: asset_version(),
         guest_favicon_href,
@@ -1645,13 +2225,23 @@ async fn booking_confirmed_page(
         google_cal_url,
         is_cancelled: booking.status == "cancelled",
         from_burn_link: booking.burn_link_token.is_some(),
+        cancel_csrf_token,
     })
 }
 
 async fn booking_download_ics(
     State(state): State<AppState>,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Path(manage_token): Path<String>,
 ) -> Response {
+    if !state.security.check_rate_limit(
+        "token_lookup",
+        &client_ip.to_string(),
+        30,
+        std::time::Duration::from_secs(60),
+    ) {
+        return (StatusCode::TOO_MANY_REQUESTS, "Too many requests").into_response();
+    }
     let (settings, booking, meeting) = {
         let db = match state.db.lock() {
             Ok(d) => d,
@@ -1700,10 +2290,50 @@ async fn booking_download_ics(
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct GuestCancelForm {
+    #[serde(default)]
+    csrf_token: String,
+}
+
 async fn booking_cancel_guest(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Path(manage_token): Path<String>,
+    Form(form): Form<GuestCancelForm>,
 ) -> Response {
+    let ip_str = client_ip.to_string();
+    if !state.security.check_rate_limit(
+        "cancel_ip",
+        &ip_str,
+        10,
+        std::time::Duration::from_secs(10 * 60),
+    ) {
+        return (StatusCode::TOO_MANY_REQUESTS, "Too many cancel attempts").into_response();
+    }
+
+    let (csrf_secret, public_base_url) = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_settings().ok())
+        .map(|s| (s.csrf_secret, s.public_base_url))
+        .unwrap_or_default();
+
+    let expected_cancel_csrf = derive_cancel_csrf_token(&csrf_secret, &manage_token);
+    if !is_same_origin_request(&headers, &public_base_url)
+        || !constant_time_eq(
+            form.csrf_token.trim().as_bytes(),
+            expected_cancel_csrf.as_bytes(),
+        )
+    {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("guest_cancel_csrf_denied", &ip_str, "/b/cancel");
+        }
+        return (StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+    }
+
     let res = {
         let db = match state.db.lock() {
             Ok(d) => d,
@@ -1736,7 +2366,6 @@ struct AdminFlashQuery {
     flash: Option<String>,
     err: Option<String>,
     copy: Option<String>,
-    new_token: Option<String>,
     edit_mt: Option<i64>,
     new_mt: Option<String>,
     tab: Option<String>,
@@ -1794,6 +2423,7 @@ struct MeetingTypeRowVm {
 #[template(path = "admin_bookings.html")]
 struct AdminBookingsTemplate {
     asset_v: &'static str,
+    csrf_token: String,
     host_label: String,
     flash: String,
     flash_error: String,
@@ -1910,6 +2540,11 @@ async fn admin_bookings_page(
                 e.format("%H:%M")
             )
         };
+        let safe_video = if b.video_url.trim().starts_with("https://") {
+            b.video_url
+        } else {
+            String::new()
+        };
         let vm = AgendaBookingVm {
             id: b.id,
             meeting_slug: b.meeting_slug,
@@ -1920,7 +2555,7 @@ async fn admin_bookings_page(
             guest_email: b.guest_email,
             topic: b.topic,
             time_label,
-            video_url: b.video_url,
+            video_url: safe_video,
             is_personal_invite: b.burn_link_token.is_some(),
         };
         if is_today {
@@ -1987,12 +2622,16 @@ async fn admin_bookings_page(
     .0
     .to_string();
 
+    let csrf_token = csrf_token_from_headers(&settings.csrf_secret, &headers);
+    let safe_flash_copy = sanitize_flash_copy_url(q.copy.as_deref(), base);
+
     render_html(AdminBookingsTemplate {
         asset_v: asset_version(),
+        csrf_token,
         host_label: format!("{} · {host_domain}", settings.host_name),
         flash: q.flash.unwrap_or_default(),
         flash_error: q.err.unwrap_or_default(),
-        flash_copy_url: q.copy.unwrap_or_default(),
+        flash_copy_url: safe_flash_copy,
         public_booking_url,
         show_new_mt: q.new_mt.is_some(),
         editing_id: q.edit_mt.unwrap_or(0),
@@ -2349,6 +2988,7 @@ struct CalendarSourceVm {
 #[template(path = "admin_calendars.html")]
 struct AdminCalendarsTemplate {
     asset_v: &'static str,
+    csrf_token: String,
     host_label: String,
     host_email: String,
     effective_email: String,
@@ -2409,6 +3049,14 @@ struct AdminCalendarsTemplate {
     overrides: Vec<FocusBlockVm>,
     overrides_count: usize,
     default_override_date: String,
+    // Bot Protection: Cloudflare Turnstile
+    turnstile_enabled: bool,
+    turnstile_active: bool,
+    turnstile_site_key: String,
+    has_turnstile_secret: bool,
+    turnstile_hostnames: String,
+    expected_turnstile_hostnames_label: String,
+    agent_turnstile_prompt: String,
 }
 
 fn shorten_ics_display(url: &str) -> String {
@@ -2686,9 +3334,24 @@ async fn admin_calendars_page(
     };
 
     let host_tz_name = settings.host_timezone.clone();
+    let csrf_token = csrf_token_from_headers(&settings.csrf_secret, &headers);
+    let turnstile_active = settings.turnstile_active();
+    let expected_ts_hosts = settings.expected_turnstile_hostnames();
+    let expected_turnstile_hostnames_label = if expected_ts_hosts.is_empty() {
+        public_domain.clone()
+    } else {
+        expected_ts_hosts.join(", ")
+    };
+    let agent_turnstile_prompt = format!(
+        "Help me set up Cloudflare Turnstile bot protection for my self-hosted RustCal at {base}.\n\
+         1. In Cloudflare Dashboard -> Turnstile -> Add widget, create a Managed widget for hostname: {public_domain}.\n\
+         2. Give me the Site Key and Secret Key (or set RUSTCAL_TURNSTILE_SITE_KEY and RUSTCAL_TURNSTILE_SECRET in my server environment).\n\
+         3. I will paste them under Bot Protection (Cloudflare Turnstile) at {base}/admin/calendars and enable verification for guest slot bookings."
+    );
 
     render_html(AdminCalendarsTemplate {
         asset_v: asset_version(),
+        csrf_token,
         host_label: format_host_label(&settings),
         host_email: settings.host_email,
         effective_email,
@@ -2746,6 +3409,13 @@ async fn admin_calendars_page(
         overrides,
         overrides_count,
         default_override_date,
+        turnstile_enabled: settings.turnstile_enabled,
+        turnstile_active,
+        turnstile_site_key: settings.turnstile_site_key,
+        has_turnstile_secret: !settings.turnstile_secret_key.is_empty(),
+        turnstile_hostnames: settings.turnstile_hostnames,
+        expected_turnstile_hostnames_label,
+        agent_turnstile_prompt,
     })
 }
 
@@ -3031,10 +3701,72 @@ async fn admin_save_video(
         )
         .into_response();
     }
-    if let Ok(db) = state.db.lock() {
-        let _ = db.update_video_preference(provider, &form.static_video_url);
+    let res = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| db.update_video_preference(provider, &form.static_video_url));
+    match res {
+        Ok(()) => {
+            Redirect::to("/admin/calendars?flash=Video+conferencing+preference+updated.")
+                .into_response()
+        }
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?stage=video&err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response(),
     }
-    Redirect::to("/admin/calendars?flash=Video+conferencing+preference+updated.").into_response()
+}
+
+#[derive(Deserialize)]
+struct TurnstileForm {
+    turnstile_enabled: Option<String>,
+    #[serde(default)]
+    turnstile_site_key: String,
+    #[serde(default)]
+    turnstile_secret_key: String,
+    #[serde(default)]
+    turnstile_hostnames: String,
+}
+
+async fn admin_save_turnstile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<TurnstileForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let enabled = form.turnstile_enabled.is_some();
+    let res = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| {
+            db.update_turnstile_settings(
+                enabled,
+                &form.turnstile_site_key,
+                &form.turnstile_secret_key,
+                &form.turnstile_hostnames,
+            )
+        });
+    match res {
+        Ok(()) => Redirect::to(&format!(
+            "/admin/calendars?flash={}",
+            urlencoding::encode(if enabled {
+                "Cloudflare Turnstile bot protection enabled for slot bookings."
+            } else {
+                "Cloudflare Turnstile settings saved (currently disabled)."
+            })
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3254,6 +3986,9 @@ async fn admin_google_connect(State(state): State<AppState>, headers: HeaderMap)
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
+    let Some(raw_session) = extract_cookie(&headers, SESSION_COOKIE) else {
+        return Redirect::to("/admin/login").into_response();
+    };
     let settings = match state.db.lock().ok().and_then(|db| db.get_settings().ok()) {
         Some(s) => s,
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
@@ -3264,39 +3999,87 @@ async fn admin_google_connect(State(state): State<AppState>, headers: HeaderMap)
         )
         .into_response();
     }
-    let url = google_oauth_authorize_url(&settings, &crate::db::random_hex(8));
-    Redirect::to(&url).into_response()
+    let nonce = crate::db::random_hex(16);
+    let state_param = derive_oauth_state(&settings.csrf_secret, &raw_session, &nonce);
+    let url = google_oauth_authorize_url(&settings, &state_param);
+    let is_https = request_is_https(&state, &headers);
+    let mut resp = Redirect::to(&url).into_response();
+    let secure_attr = if is_https { "; Secure" } else { "" };
+    if let Ok(val) = HeaderValue::from_str(&format!(
+        "{OAUTH_STATE_COOKIE}={nonce}; Path=/admin/google/callback; HttpOnly; SameSite=Lax; Max-Age=600{secure_attr}"
+    )) {
+        resp.headers_mut().append(SET_COOKIE, val);
+    }
+    resp
 }
 
 #[derive(Deserialize)]
 struct GoogleCallbackQuery {
     code: Option<String>,
     error: Option<String>,
+    state: Option<String>,
 }
 
 async fn admin_google_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Query(q): Query<GoogleCallbackQuery>,
 ) -> Response {
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
+    let is_https = request_is_https(&state, &headers);
+    let clear_oauth_cookie = |resp: &mut Response| {
+        let secure_attr = if is_https { "; Secure" } else { "" };
+        if let Ok(val) = HeaderValue::from_str(&format!(
+            "{OAUTH_STATE_COOKIE}=; Path=/admin/google/callback; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}"
+        )) {
+            resp.headers_mut().append(SET_COOKIE, val);
+        }
+    };
+
     if let Some(err) = q.error {
-        return Redirect::to(&format!(
+        let mut resp = Redirect::to(&format!(
             "/admin/calendars?flash={}",
             urlencoding::encode(&format!("Google OAuth cancelled: {err}"))
         ))
         .into_response();
+        clear_oauth_cookie(&mut resp);
+        return resp;
     }
-    let Some(code) = q.code else {
-        return Redirect::to("/admin/calendars?flash=Missing+OAuth+code").into_response();
-    };
+
     let settings = match state.db.lock().ok().and_then(|db| db.get_settings().ok()) {
         Some(s) => s,
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
     };
-    match exchange_google_code(&state, &settings, &code).await {
+
+    let raw_session = extract_cookie(&headers, SESSION_COOKIE).unwrap_or_default();
+    let cookie_nonce = extract_cookie(&headers, OAUTH_STATE_COOKIE).unwrap_or_default();
+    let query_state = q.state.as_deref().unwrap_or("");
+    if !verify_oauth_state(&settings.csrf_secret, &raw_session, &cookie_nonce, query_state) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit(
+                "oauth_csrf_denied",
+                &client_ip.to_string(),
+                "/admin/google/callback",
+            );
+        }
+        let mut resp = Redirect::to(
+            "/admin/calendars?err=Invalid+OAuth+state.+Please+start+Google+connection+again.",
+        )
+        .into_response();
+        clear_oauth_cookie(&mut resp);
+        return resp;
+    }
+
+    let Some(code) = q.code else {
+        let mut resp = Redirect::to("/admin/calendars?flash=Missing+OAuth+code").into_response();
+        clear_oauth_cookie(&mut resp);
+        return resp;
+    };
+
+    let mut resp = match exchange_google_code(&state, &settings, &code).await {
         Ok((refresh, email, granted_scopes)) => {
             let add_res = state
                 .db
@@ -3315,33 +4098,38 @@ async fn admin_google_callback(
                     Ok(src)
                 });
             if let Err(err) = add_res {
-                return Redirect::to(&format!(
+                Redirect::to(&format!(
                     "/admin/calendars?err={}",
                     urlencoding::encode(&err)
                 ))
-                .into_response();
-            }
-            let gmail_note = if granted_scopes.contains("gmail.send") {
-                " Owner Gmail alerts enabled."
+                .into_response()
             } else {
-                ""
-            };
-            let sync_note = match refresh_all_calendar_sources(&state).await {
-                Ok((_, n)) => format!("Connected {email} and synced {n} busy events.{gmail_note}"),
-                Err(_) => format!("Connected Google Calendar ({email}).{gmail_note}"),
-            };
-            Redirect::to(&format!(
-                "/admin/calendars?flash={}",
-                urlencoding::encode(&sync_note)
-            ))
-            .into_response()
+                let gmail_note = if granted_scopes.contains("gmail.send") {
+                    " Owner Gmail alerts enabled."
+                } else {
+                    ""
+                };
+                let sync_note = match refresh_all_calendar_sources(&state).await {
+                    Ok((_, n)) => {
+                        format!("Connected {email} and synced {n} busy events.{gmail_note}")
+                    }
+                    Err(_) => format!("Connected Google Calendar ({email}).{gmail_note}"),
+                };
+                Redirect::to(&format!(
+                    "/admin/calendars?flash={}",
+                    urlencoding::encode(&sync_note)
+                ))
+                .into_response()
+            }
         }
         Err(err) => Redirect::to(&format!(
             "/admin/calendars?err={}",
             urlencoding::encode(&err)
         ))
         .into_response(),
-    }
+    };
+    clear_oauth_cookie(&mut resp);
+    resp
 }
 
 async fn admin_refresh_google_busy(
@@ -3531,6 +4319,7 @@ async fn admin_delete_date_override(
 #[template(path = "admin_appearance.html")]
 struct AdminAppearanceTemplate {
     asset_v: &'static str,
+    csrf_token: String,
     host_label: String,
     host_name: String,
     host_initial: String,
@@ -3677,8 +4466,10 @@ async fn admin_appearance_page(
 
     let logo_url = logo_asset_url(&settings.logo_data_uri).unwrap_or_default();
     let has_custom_logo = !logo_url.is_empty();
+    let csrf_token = csrf_token_from_headers(&settings.csrf_secret, &headers);
     render_html(AdminAppearanceTemplate {
         asset_v: asset_version(),
+        csrf_token,
         host_label: format_host_label(&settings),
         host_name: settings.host_name,
         host_initial,
@@ -3883,6 +4674,7 @@ struct McpToolVm {
 #[template(path = "admin_mcp.html")]
 struct AdminMcpTemplate {
     asset_v: &'static str,
+    csrf_token: String,
     host_label: String,
     mcp_endpoint: String,
     new_token_raw: String,
@@ -3896,11 +4688,7 @@ struct AdminMcpTemplate {
     denied_outbound_count: i64,
 }
 
-async fn admin_mcp_page(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<AdminFlashQuery>,
-) -> Response {
+async fn admin_mcp_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
@@ -3916,13 +4704,23 @@ async fn admin_mcp_page(
         )
     };
 
+    let session_hash = extract_cookie(&headers, SESSION_COOKIE)
+        .map(|raw| sha256_hex(&raw))
+        .unwrap_or_default();
+    let new_token_raw = state
+        .security
+        .take_mcp_token_flash(&session_hash)
+        .unwrap_or_default();
+
     let endpoint = format!("{}/mcp", settings.public_base_url.trim_end_matches('/'));
-    let display_tok = q
-        .new_token
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| tokens.first().map(|t| t.token_prefix.clone()))
-        .unwrap_or_else(|| "rc_live_YOUR_TOKEN".to_string());
+    let display_tok = if !new_token_raw.is_empty() {
+        new_token_raw.clone()
+    } else {
+        tokens
+            .first()
+            .map(|t| t.token_prefix.clone())
+            .unwrap_or_else(|| "rc_live_YOUR_TOKEN".to_string())
+    };
 
     let snippet_claude = serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -3993,12 +4791,14 @@ async fn admin_mcp_page(
     ];
 
     let permitted_hosts = OutboundClient::permitted_hosts(&settings).join(", ");
+    let csrf_token = csrf_token_from_headers(&settings.csrf_secret, &headers);
 
     render_html(AdminMcpTemplate {
         asset_v: asset_version(),
+        csrf_token,
         host_label: format_host_label(&settings),
         mcp_endpoint: endpoint,
-        new_token_raw: q.new_token.unwrap_or_default(),
+        new_token_raw,
         tokens,
         snippet_claude,
         snippet_cursor,
@@ -4019,29 +4819,31 @@ struct CreateTokenForm {
 async fn admin_create_mcp_token(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Form(form): Form<CreateTokenForm>,
 ) -> Response {
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
-    let created = state
-        .db
-        .lock()
-        .ok()
-        .and_then(|db| db.create_mcp_token(&form.name, &form.scopes).ok());
-    match created {
-        Some(tok) => Redirect::to(&format!(
-            "/admin/mcp?new_token={}",
-            urlencoding::encode(&tok.raw_token)
-        ))
-        .into_response(),
-        None => Redirect::to("/admin/mcp").into_response(),
+    let created = state.db.lock().ok().and_then(|db| {
+        let tok = db.create_mcp_token(&form.name, &form.scopes).ok()?;
+        let _ = db.record_security_audit("mcp_token_created", &client_ip.to_string(), &tok.name);
+        Some(tok)
+    });
+    if let Some(tok) = created {
+        if let Some(raw_session) = extract_cookie(&headers, SESSION_COOKIE) {
+            state
+                .security
+                .put_mcp_token_flash(&sha256_hex(&raw_session), tok.raw_token);
+        }
     }
+    Redirect::to("/admin/mcp").into_response()
 }
 
 async fn admin_revoke_mcp_token(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Path(id): Path<i64>,
 ) -> Response {
     if !is_authenticated(&state, &headers) {
@@ -4049,6 +4851,7 @@ async fn admin_revoke_mcp_token(
     }
     if let Ok(db) = state.db.lock() {
         let _ = db.revoke_mcp_token(id);
+        let _ = db.record_security_audit("mcp_token_revoked", &client_ip.to_string(), &id.to_string());
     }
     Redirect::to("/admin/mcp").into_response()
 }
@@ -4058,8 +4861,27 @@ async fn admin_revoke_mcp_token(
 async fn mcp_http_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let ip_str = client_ip.to_string();
+    if !state.security.check_rate_limit(
+        "mcp_req",
+        &ip_str,
+        120,
+        std::time::Duration::from_secs(60),
+    ) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": payload.get("id").cloned().unwrap_or(Value::Null),
+                "error": { "code": -32005, "message": "Rate limit exceeded" }
+            })),
+        )
+            .into_response();
+    }
+
     let auth_header = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -4067,6 +4889,22 @@ async fn mcp_http_handler(
     let raw_token = match auth_header.strip_prefix("Bearer ") {
         Some(t) if !t.trim().is_empty() => t.trim(),
         _ => {
+            if !state.security.check_rate_limit(
+                "mcp_fail",
+                &ip_str,
+                10,
+                std::time::Duration::from_secs(15 * 60),
+            ) {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": payload.get("id").cloned().unwrap_or(Value::Null),
+                        "error": { "code": -32005, "message": "Too many unauthorized attempts" }
+                    })),
+                )
+                    .into_response();
+            }
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
@@ -4086,8 +4924,22 @@ async fn mcp_http_handler(
         .and_then(|db| db.verify_mcp_token(raw_token).ok().flatten());
 
     let Some(tok) = token_row else {
+        let allowed = state.security.check_rate_limit(
+            "mcp_fail",
+            &ip_str,
+            10,
+            std::time::Duration::from_secs(15 * 60),
+        );
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("mcp_auth_failed", &ip_str, "/mcp");
+        }
+        let status = if allowed {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
         return (
-            StatusCode::UNAUTHORIZED,
+            status,
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": payload.get("id").cloned().unwrap_or(Value::Null),
@@ -4105,6 +4957,117 @@ async fn mcp_http_handler(
 }
 
 // ---------- Helpers ----------
+
+pub fn csrf_token_for_session(state: &AppState, raw_session_cookie: &str) -> String {
+    let csrf_secret = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_settings().ok())
+        .map(|s| s.csrf_secret)
+        .unwrap_or_default();
+    derive_admin_csrf_token(&csrf_secret, raw_session_cookie)
+}
+
+fn csrf_token_from_headers(csrf_secret: &str, headers: &HeaderMap) -> String {
+    extract_cookie(headers, SESSION_COOKIE)
+        .map(|raw| derive_admin_csrf_token(csrf_secret, &raw))
+        .unwrap_or_default()
+}
+
+fn sanitize_flash_copy_url(copy_opt: Option<&str>, public_base: &str) -> String {
+    let Some(raw) = copy_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    if raw.len() > 512 || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return String::new();
+    }
+    let prefix = format!("{}/", public_base.trim_end_matches('/'));
+    if raw.starts_with(&prefix) {
+        raw.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn request_is_https(state: &AppState, headers: &HeaderMap) -> bool {
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_settings().ok())
+        .map(|s| s.public_base_url.trim().starts_with("https://"))
+        .unwrap_or(false)
+}
+
+fn is_same_origin_request(headers: &HeaderMap, public_base_url: &str) -> bool {
+    if let Some(sfs) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        let val = sfs.trim().to_ascii_lowercase();
+        if val != "same-origin" && val != "none" {
+            return false;
+        }
+    }
+    if let Some(origin_raw) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        let Ok(origin_url) = reqwest::Url::parse(origin_raw.trim()) else {
+            return false;
+        };
+        let Some(origin_host) = origin_url.host_str() else {
+            return false;
+        };
+        let origin_port = origin_url.port_or_known_default();
+
+        let host_matches = headers
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| reqwest::Url::parse(&format!("{}://{}", origin_url.scheme(), h.trim())).ok())
+            .is_some_and(|h_url| {
+                h_url
+                    .host_str()
+                    .is_some_and(|hh| hh.eq_ignore_ascii_case(origin_host))
+                    && h_url.port_or_known_default() == origin_port
+            });
+
+        let public_matches = reqwest::Url::parse(public_base_url.trim())
+            .ok()
+            .is_some_and(|p_url| {
+                p_url.scheme().eq_ignore_ascii_case(origin_url.scheme())
+                    && p_url
+                        .host_str()
+                        .is_some_and(|ph| ph.eq_ignore_ascii_case(origin_host))
+                    && p_url.port_or_known_default() == origin_port
+            });
+
+        if !host_matches && !public_matches {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_form_field_from_bytes(body: &[u8], key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    let prefix_bytes = prefix.as_bytes();
+    for pair in body.split(|&b| b == b'&') {
+        if let Some(rest) = pair.strip_prefix(prefix_bytes) {
+            let raw_str = std::str::from_utf8(rest).ok()?;
+            let plus_as_space = raw_str.replace('+', " ");
+            return urlencoding::decode(&plus_as_space)
+                .ok()
+                .map(|c| c.into_owned());
+        }
+    }
+    None
+}
 
 fn render_html<T: Template>(tpl: T) -> Response {
     match tpl.render() {
@@ -4140,9 +5103,20 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn set_session_cookie(resp: &mut Response, token: &str) {
+fn set_session_cookie(resp: &mut Response, token: &str, is_https: bool) {
+    let secure_attr = if is_https { "; Secure" } else { "" };
     let cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600"
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600{secure_attr}"
+    );
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(SET_COOKIE, val);
+    }
+}
+
+fn clear_session_cookie(resp: &mut Response, is_https: bool) {
+    let secure_attr = if is_https { "; Secure" } else { "" };
+    let cookie = format!(
+        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}"
     );
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().append(SET_COOKIE, val);

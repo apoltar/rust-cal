@@ -77,7 +77,7 @@
 
       <div class="grid-2" style="gap: 10px; margin: 16px 0;">
         <a class="btn btn-full" href="/b/{{ manage_token }}/ics">Download .ics</a>
-        <a class="btn btn-full" href="{{ google_cal_url }}" target="_blank" rel="noopener">Add to Google Calendar</a>
+        <a class="btn btn-full" href="{{ google_cal_url }}" target="_blank" rel="noopener noreferrer">Add to Google Calendar</a>
       </div>
 
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 14px; border-top: 1px solid var(--outline-variant); flex-wrap: wrap;">
@@ -85,6 +85,7 @@
         <div style="display: flex; gap: 8px;">
           <a class="btn btn-sm" href="/{{ meeting_slug }}?reschedule={{ manage_token }}&tz={{ guest_timezone }}">Reschedule</a>
           <form method="post" action="/b/{{ manage_token }}/cancel" style="margin: 0;">
+            <input type="hidden" name="csrf_token" value="{{ cancel_csrf_token }}">
             <button type="submit" class="btn btn-sm btn-danger">Cancel Booking</button>
           </form>
         </div>

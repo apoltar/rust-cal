@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use chrono::{DateTime, Duration, Utc};
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -67,7 +70,53 @@ pub struct Settings {
     pub welcome_message: String,
     pub avatar_hash: String,
     pub avatar_filename: String,
+    pub csrf_secret: String,
+    pub turnstile_enabled: bool,
+    pub turnstile_site_key: String,
+    pub turnstile_secret_key: String,
+    pub turnstile_hostnames: String,
     pub allowed_ics_urls: Vec<String>,
+}
+
+impl Settings {
+    pub fn turnstile_active(&self) -> bool {
+        self.turnstile_enabled
+            && !self.turnstile_site_key.trim().is_empty()
+            && !self.turnstile_secret_key.trim().is_empty()
+    }
+
+    pub fn expected_turnstile_hostnames(&self) -> Vec<String> {
+        let base_host = reqwest::Url::parse(self.public_base_url.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+
+        let is_prod_https = self.public_base_url.trim().starts_with("https://")
+            && !matches!(
+                base_host.as_deref(),
+                Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+            );
+
+        let mut hosts: Vec<String> = self
+            .turnstile_hostnames
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+
+        if hosts.is_empty() {
+            if let Some(h) = base_host {
+                hosts.push(h);
+            }
+        }
+
+        if is_prod_https {
+            hosts.retain(|h| !matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"));
+        }
+
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +308,7 @@ impl Database {
         let conn = Connection::open(path)?;
         let db = Self { conn };
         db.init()?;
+        restrict_db_file_permissions(path);
         Ok(db)
     }
 
@@ -324,7 +374,12 @@ impl Database {
                 welcome_message TEXT NOT NULL DEFAULT 'Welcome to my scheduling page. Choose a session topic below to pick a time that works for you.',
                 avatar_data_uri TEXT NOT NULL DEFAULT '',
                 avatar_hash TEXT NOT NULL DEFAULT '',
-                avatar_filename TEXT NOT NULL DEFAULT ''
+                avatar_filename TEXT NOT NULL DEFAULT '',
+                csrf_secret TEXT NOT NULL DEFAULT '',
+                turnstile_enabled INTEGER NOT NULL DEFAULT 0,
+                turnstile_site_key TEXT NOT NULL DEFAULT '',
+                turnstile_secret_key TEXT NOT NULL DEFAULT '',
+                turnstile_hostnames TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS calendar_sources (
@@ -423,6 +478,14 @@ impl Database {
                 status_code INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS security_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                actor_ip TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -453,11 +516,31 @@ impl Database {
             "ALTER TABLE settings ADD COLUMN avatar_data_uri TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE settings ADD COLUMN avatar_hash TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE settings ADD COLUMN avatar_filename TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN csrf_secret TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN turnstile_enabled INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE settings ADD COLUMN turnstile_site_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN turnstile_secret_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN turnstile_hostnames TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE meeting_types ADD COLUMN topic_color TEXT NOT NULL DEFAULT '#F97316'",
             "ALTER TABLE meeting_types ADD COLUMN show_on_directory INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE calendar_sources ADD COLUMN oauth_scopes TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = self.conn.execute(ddl, []);
+        }
+
+        // Ensure persistent per-instance HMAC secret for CSRF & OAuth state tokens
+        let current_csrf_secret: String = self
+            .conn
+            .query_row("SELECT csrf_secret FROM settings WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or_default();
+        if current_csrf_secret.trim().is_empty() {
+            let new_secret = random_hex(32);
+            let _ = self.conn.execute(
+                "UPDATE settings SET csrf_secret = ?1 WHERE id = 1",
+                params![new_secret],
+            );
         }
 
         // Backfill 16-char avatar_hash once for databases that already have a saved host photo
@@ -610,26 +693,150 @@ impl Database {
     }
 
     pub fn ensure_public_url(&self, public_url: &str) -> rusqlite::Result<()> {
+        let Ok(clean_url) = validate_public_base_url(public_url) else {
+            return Ok(());
+        };
         let current: String = self.conn.query_row(
             "SELECT public_base_url FROM settings WHERE id = 1",
             [],
             |r| r.get(0),
         )?;
-        if current == "http://127.0.0.1:3000" && public_url != current {
+        if current == "http://127.0.0.1:3000" && clean_url != current {
             self.conn.execute(
                 "UPDATE settings SET public_base_url = ?1 WHERE id = 1",
-                params![public_url],
+                params![clean_url],
             )?;
         }
         Ok(())
     }
 
     pub fn bootstrap_admin_password(&self, password: &str) -> rusqlite::Result<()> {
+        let (initialized, current_hash): (i64, String) = self.conn.query_row(
+            "SELECT initialized, admin_password_hash FROM settings WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if initialized != 0 && !current_hash.is_empty() && verify_password(password, &current_hash) {
+            if needs_password_rehash(&current_hash) {
+                let upgraded = hash_password(password);
+                self.conn.execute(
+                    "UPDATE settings SET admin_password_hash = ?1 WHERE id = 1",
+                    params![upgraded],
+                )?;
+            }
+            return Ok(());
+        }
+
         let hash = hash_password(password);
         self.conn.execute(
             "UPDATE settings SET admin_password_hash = ?1, initialized = 1 WHERE id = 1",
             params![hash],
         )?;
+        self.conn.execute("DELETE FROM admin_sessions", [])?;
+        Ok(())
+    }
+
+    pub fn upgrade_admin_password_hash(&self, new_hash: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE settings SET admin_password_hash = ?1 WHERE id = 1",
+            params![new_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_turnstile_from_env(
+        &self,
+        site_key: Option<&str>,
+        secret_key: Option<&str>,
+        hostnames: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let sk = site_key.map(str::trim).filter(|s| !s.is_empty());
+        let sec = secret_key.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(sk), Some(sec)) = (sk, sec) {
+            let hn = hostnames.map(str::trim).unwrap_or("");
+            self.conn.execute(
+                "UPDATE settings
+                 SET turnstile_enabled = 1,
+                     turnstile_site_key = ?1,
+                     turnstile_secret_key = ?2,
+                     turnstile_hostnames = CASE WHEN ?3 != '' THEN ?3 ELSE turnstile_hostnames END
+                 WHERE id = 1",
+                params![sk, sec, hn],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn update_turnstile_settings(
+        &self,
+        enabled: bool,
+        site_key: &str,
+        secret_key: &str,
+        hostnames: &str,
+    ) -> Result<(), String> {
+        let clean_site_key = site_key.trim();
+        if clean_site_key.len() > 128 || !clean_site_key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("Invalid Cloudflare Turnstile Site Key.".to_string());
+        }
+        let clean_secret = secret_key.trim();
+        if clean_secret.len() > 256 || !clean_secret.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("Invalid Cloudflare Turnstile Secret Key.".to_string());
+        }
+        let clean_hostnames: Vec<String> = hostnames
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        for h in &clean_hostnames {
+            if h.len() > 253
+                || !h
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':')
+            {
+                return Err(format!("Invalid Turnstile hostname '{h}'."));
+            }
+        }
+        let joined_hostnames = clean_hostnames.join(",");
+
+        let existing_secret: String = self
+            .conn
+            .query_row(
+                "SELECT turnstile_secret_key FROM settings WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let effective_secret = if !clean_secret.is_empty() {
+            clean_secret.to_string()
+        } else if !enabled && clean_site_key.is_empty() {
+            String::new()
+        } else {
+            existing_secret
+        };
+
+        if enabled && (clean_site_key.is_empty() || effective_secret.is_empty()) {
+            return Err(
+                "Both Cloudflare Turnstile Site Key and Secret Key are required to enable Turnstile."
+                    .to_string(),
+            );
+        }
+
+        self.conn
+            .execute(
+                "UPDATE settings
+                 SET turnstile_enabled = ?1,
+                     turnstile_site_key = ?2,
+                     turnstile_secret_key = ?3,
+                     turnstile_hostnames = ?4
+                 WHERE id = 1",
+                params![
+                    if enabled { 1 } else { 0 },
+                    clean_site_key,
+                    effective_secret,
+                    joined_hostnames
+                ],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -653,6 +860,41 @@ impl Database {
         Ok(())
     }
 
+    pub fn complete_setup_with_hash(
+        &self,
+        host_name: &str,
+        host_email: &str,
+        host_timezone: &str,
+        public_base_url: &str,
+        password_hash: &str,
+    ) -> Result<(), String> {
+        let clean_url = validate_public_base_url(public_base_url)?;
+        let clean_name = sanitize_guest_text(host_name, 80, true);
+        if clean_name.is_empty() {
+            return Err("Host name is required.".to_string());
+        }
+        let clean_email = validate_guest_email(host_email)?;
+        let clean_tz = host_timezone.trim();
+        if clean_tz.parse::<chrono_tz::Tz>().is_err() {
+            return Err("Invalid IANA timezone.".to_string());
+        }
+        self.conn
+            .execute(
+                "UPDATE settings
+                 SET initialized = 1,
+                     host_name = ?1,
+                     host_email = ?2,
+                     host_timezone = ?3,
+                     public_base_url = ?4,
+                     admin_password_hash = ?5
+                 WHERE id = 1",
+                params![clean_name, clean_email, clean_tz, clean_url, password_hash],
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = self.conn.execute("DELETE FROM admin_sessions", []);
+        Ok(())
+    }
+
     pub fn complete_setup(
         &self,
         host_name: &str,
@@ -660,26 +902,9 @@ impl Database {
         host_timezone: &str,
         public_base_url: &str,
         password: &str,
-    ) -> rusqlite::Result<()> {
+    ) -> Result<(), String> {
         let hash = hash_password(password);
-        self.conn.execute(
-            "UPDATE settings
-             SET initialized = 1,
-                 host_name = ?1,
-                 host_email = ?2,
-                 host_timezone = ?3,
-                 public_base_url = ?4,
-                 admin_password_hash = ?5
-             WHERE id = 1",
-            params![
-                host_name.trim(),
-                host_email.trim(),
-                host_timezone.trim(),
-                public_base_url.trim().trim_end_matches('/'),
-                hash
-            ],
-        )?;
-        Ok(())
+        self.complete_setup_with_hash(host_name, host_email, host_timezone, public_base_url, &hash)
     }
 
     pub fn get_settings(&self) -> rusqlite::Result<Settings> {
@@ -695,7 +920,9 @@ impl Database {
                     hide_powered_by, monogram_fallback, logo_data_uri, logo_filename,
                     secondary_color, secondary_auto, bg_pattern, bg_opacity,
                     bg_image_hash, bg_image_filename,
-                    root_mode, host_headline, welcome_message, avatar_hash, avatar_filename
+                    root_mode, host_headline, welcome_message, avatar_hash, avatar_filename,
+                    csrf_secret, turnstile_enabled, turnstile_site_key, turnstile_secret_key,
+                    turnstile_hostnames
              FROM settings WHERE id = 1",
             [],
             |r| {
@@ -745,6 +972,11 @@ impl Database {
                     welcome_message: r.get(42)?,
                     avatar_hash: r.get(43)?,
                     avatar_filename: r.get(44)?,
+                    csrf_secret: r.get(45)?,
+                    turnstile_enabled: r.get::<_, i64>(46)? != 0,
+                    turnstile_site_key: r.get(47)?,
+                    turnstile_secret_key: r.get(48)?,
+                    turnstile_hostnames: r.get(49)?,
                     allowed_ics_urls: Vec::new(),
                 })
             },
@@ -1103,6 +1335,20 @@ impl Database {
         Ok(())
     }
 
+    pub fn cleanup_expired_admin_sessions(&self) -> rusqlite::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "DELETE FROM admin_sessions WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_all_admin_sessions(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM admin_sessions", [])?;
+        Ok(())
+    }
+
     pub fn set_calendar_mode(&self, mode: &str) -> rusqlite::Result<()> {
         let normalized = if mode == "advanced" {
             "advanced"
@@ -1136,6 +1382,11 @@ impl Database {
         } else {
             "jitsi"
         };
+        let safe_static_url = if !static_video_url.trim().is_empty() {
+            validate_https_meeting_url(static_video_url).unwrap_or_default()
+        } else {
+            String::new()
+        };
         self.conn.execute(
             "UPDATE settings
              SET host_email = CASE WHEN ?1 != '' THEN ?1 ELSE host_email END,
@@ -1154,7 +1405,7 @@ impl Database {
                 host_email.trim(),
                 ics_busy_url.trim(),
                 video_mode,
-                static_video_url.trim(),
+                safe_static_url,
                 resend_api_key.trim(),
                 smtp_url.trim(),
                 smtp_from.trim(),
@@ -1214,16 +1465,23 @@ impl Database {
         &self,
         simple_video_mode: &str,
         static_video_url: &str,
-    ) -> rusqlite::Result<()> {
+    ) -> Result<(), String> {
         let mode = if simple_video_mode == "static" {
             "static"
         } else {
             "jitsi"
         };
-        self.conn.execute(
-            "UPDATE settings SET simple_video_mode = ?1, static_video_url = ?2 WHERE id = 1",
-            params![mode, static_video_url.trim()],
-        )?;
+        let clean_url = if mode == "static" {
+            validate_https_meeting_url(static_video_url)?
+        } else {
+            String::new()
+        };
+        self.conn
+            .execute(
+                "UPDATE settings SET simple_video_mode = ?1, static_video_url = ?2 WHERE id = 1",
+                params![mode, clean_url],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1231,25 +1489,29 @@ impl Database {
         &self,
         provider: &str,
         static_video_url: &str,
-    ) -> rusqlite::Result<()> {
+    ) -> Result<(), String> {
         match provider {
             "google_meet" => {
-                self.conn.execute(
-                    "UPDATE settings SET google_auto_meet = 1 WHERE id = 1",
-                    [],
-                )?;
+                self.conn
+                    .execute("UPDATE settings SET google_auto_meet = 1 WHERE id = 1", [])
+                    .map_err(|e| e.to_string())?;
             }
             "static" => {
-                self.conn.execute(
-                    "UPDATE settings SET google_auto_meet = 0, simple_video_mode = 'static', static_video_url = ?1 WHERE id = 1",
-                    params![static_video_url.trim()],
-                )?;
+                let clean_url = validate_https_meeting_url(static_video_url)?;
+                self.conn
+                    .execute(
+                        "UPDATE settings SET google_auto_meet = 0, simple_video_mode = 'static', static_video_url = ?1 WHERE id = 1",
+                        params![clean_url],
+                    )
+                    .map_err(|e| e.to_string())?;
             }
             _ => {
-                self.conn.execute(
-                    "UPDATE settings SET google_auto_meet = 0, simple_video_mode = 'jitsi' WHERE id = 1",
-                    [],
-                )?;
+                self.conn
+                    .execute(
+                        "UPDATE settings SET google_auto_meet = 0, simple_video_mode = 'jitsi' WHERE id = 1",
+                        [],
+                    )
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -2237,7 +2499,7 @@ impl Database {
         guest_name: &str,
         evening_override: bool,
     ) -> rusqlite::Result<BurnLink> {
-        let token = random_hex(5); // 10 hex chars, short and clean
+        let token = random_hex(12); // 96-bit entropy (24 hex chars)
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "INSERT INTO burn_links (token, meeting_slug, guest_name, evening_override, status, created_at)
@@ -2317,15 +2579,15 @@ impl Database {
 
         // 1. Validate 1-time burn link if provided
         if let Some(ref token) = req.burn_link_token {
-            let link: Option<(String, Option<i64>)> = tx
+            let link: Option<(String, Option<i64>, String)> = tx
                 .query_row(
-                    "SELECT status, booking_id FROM burn_links WHERE token = ?1",
+                    "SELECT status, booking_id, meeting_slug FROM burn_links WHERE token = ?1",
                     params![token],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
             match link {
-                Some((status, Some(bid))) if status == "burned" => {
+                Some((status, Some(bid), _)) if status == "burned" => {
                     let manage: Option<String> = tx
                         .query_row(
                             "SELECT manage_token FROM bookings WHERE id = ?1",
@@ -2337,7 +2599,7 @@ impl Database {
                         manage.unwrap_or_default(),
                     ));
                 }
-                Some((status, _)) if status == "waiting" => {}
+                Some((status, _, slug)) if status == "waiting" && slug == req.meeting_slug => {}
                 _ => return Err(BookingError::BurnLinkInvalid),
             }
         }
@@ -2358,11 +2620,13 @@ impl Database {
         }
 
         // 3. Check overlapping busy blocks for active calendar mode
-        let mode: String = tx
-            .query_row("SELECT calendar_mode FROM settings WHERE id = 1", [], |r| {
-                r.get(0)
-            })
-            .unwrap_or_else(|_| "simple".to_string());
+        let (mode, host_tz_name): (String, String) = tx
+            .query_row(
+                "SELECT calendar_mode, host_timezone FROM settings WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_else(|_| ("simple".to_string(), "Europe/Berlin".to_string()));
         let external_source = if mode == "advanced" {
             "google_cache"
         } else {
@@ -2384,12 +2648,12 @@ impl Database {
             ));
         }
 
-        // 4. Enforce daily cap (UTC day window)
-        let day_prefix = req.start_utc.format("%Y-%m-%d").to_string();
+        // 4. Enforce daily cap in host local timezone day window
+        let (day_start_utc, day_end_utc) = host_day_utc_bounds(req.start_utc, &host_tz_name);
         let day_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM bookings
-             WHERE status = 'confirmed' AND substr(start_utc, 1, 10) = ?1",
-            params![day_prefix],
+             WHERE status = 'confirmed' AND start_utc >= ?1 AND start_utc < ?2",
+            params![day_start_utc, day_end_utc],
             |r| r.get(0),
         )?;
         if day_count >= daily_cap {
@@ -2399,7 +2663,7 @@ impl Database {
         let reference = format!(
             "RC-{}-{}",
             req.start_utc.format("%Y-%m%d"),
-            random_hex(2).to_uppercase()
+            random_hex(4).to_uppercase()
         );
         let manage_token = random_hex(16);
         let now = Utc::now().to_rfc3339();
@@ -2494,11 +2758,13 @@ impl Database {
             ));
         }
 
-        let mode: String = tx
-            .query_row("SELECT calendar_mode FROM settings WHERE id = 1", [], |r| {
-                r.get(0)
-            })
-            .unwrap_or_else(|_| "simple".to_string());
+        let (mode, host_tz_name, daily_cap): (String, String, i64) = tx
+            .query_row(
+                "SELECT calendar_mode, host_timezone, daily_cap FROM settings WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or_else(|_| ("simple".to_string(), "Europe/Berlin".to_string(), 4));
         let external_source = if mode == "advanced" {
             "google_cache"
         } else {
@@ -2518,6 +2784,17 @@ impl Database {
             return Err(BookingError::SlotUnavailable(
                 "Host is busy during this interval".to_string(),
             ));
+        }
+
+        let (day_start_utc, day_end_utc) = host_day_utc_bounds(new_start, &host_tz_name);
+        let day_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM bookings
+             WHERE status = 'confirmed' AND id != ?1 AND start_utc >= ?2 AND start_utc < ?3",
+            params![booking_id, day_start_utc, day_end_utc],
+            |r| r.get(0),
+        )?;
+        if day_count >= daily_cap {
+            return Err(BookingError::DailyCapReached);
         }
 
         tx.execute(
@@ -2716,10 +2993,18 @@ impl Database {
             )
             .optional()?;
         if let Some(ref t) = token {
-            let _ = self.conn.execute(
-                "UPDATE mcp_tokens SET last_used_at = ?1 WHERE id = ?2",
-                params![Utc::now().to_rfc3339(), t.id],
-            );
+            let should_touch = match t.last_used_at.as_deref() {
+                None => true,
+                Some(ts) => DateTime::parse_from_rfc3339(ts)
+                    .map(|dt| (Utc::now() - dt.with_timezone(&Utc)) >= Duration::seconds(60))
+                    .unwrap_or(true),
+            };
+            if should_touch {
+                let _ = self.conn.execute(
+                    "UPDATE mcp_tokens SET last_used_at = ?1 WHERE id = ?2",
+                    params![Utc::now().to_rfc3339(), t.id],
+                );
+            }
         }
         Ok(token)
     }
@@ -2755,18 +3040,57 @@ impl Database {
         allowed: bool,
         status_code: u16,
     ) -> rusqlite::Result<()> {
+        let safe_host = sanitize_audit_host(host);
         self.conn.execute(
             "INSERT INTO outbound_audit (host, purpose, allowed, status_code, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
-                host,
+                safe_host,
                 purpose,
                 if allowed { 1 } else { 0 },
                 i64::from(status_code),
                 Utc::now().to_rfc3339()
             ],
         )?;
+        let id = self.conn.last_insert_rowid();
+        if id % 100 == 0 {
+            let _ = self.conn.execute(
+                "DELETE FROM outbound_audit WHERE id < ?1",
+                params![id.saturating_sub(5000)],
+            );
+        }
         Ok(())
+    }
+
+    pub fn record_security_audit(
+        &self,
+        event_type: &str,
+        actor_ip: &str,
+        detail: &str,
+    ) -> rusqlite::Result<()> {
+        let clean_detail = sanitize_guest_text(detail, 240, true);
+        let clean_ip = sanitize_guest_text(actor_ip, 64, true);
+        self.conn.execute(
+            "INSERT INTO security_audit (event_type, actor_ip, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![event_type, clean_ip, clean_detail, Utc::now().to_rfc3339()],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        if id % 100 == 0 {
+            let _ = self.conn.execute(
+                "DELETE FROM security_audit WHERE id < ?1",
+                params![id.saturating_sub(5000)],
+            );
+        }
+        Ok(())
+    }
+
+    pub fn count_security_audit_events(&self, event_type: &str) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM security_audit WHERE event_type = ?1",
+            params![event_type],
+            |r| r.get(0),
+        )
     }
 
     pub fn count_denied_outbound(&self) -> rusqlite::Result<i64> {
@@ -3065,16 +3389,27 @@ pub fn sha256_hex(input: &str) -> String {
 }
 
 pub fn hash_password(password: &str) -> String {
-    let salt = random_hex(16);
-    let mut digest = sha256_hex(&format!("{salt}:{password}"));
-    // Lightweight key stretching without extra native dependencies
-    for _ in 0..10_000 {
-        digest = sha256_hex(&format!("{salt}:{digest}"));
-    }
-    format!("sha256${salt}${digest}")
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .expect("Argon2id password hashing failed")
+        .to_string()
+}
+
+pub fn needs_password_rehash(stored: &str) -> bool {
+    !stored.starts_with("$argon2id$")
 }
 
 pub fn verify_password(password: &str, stored: &str) -> bool {
+    if stored.starts_with("$argon2") {
+        let Ok(parsed) = PasswordHash::new(stored) else {
+            return false;
+        };
+        return Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok();
+    }
+    // Legacy backwards compatibility for pre-Argon2id installations (`sha256$<salt>$<digest>`)
     let parts: Vec<&str> = stored.split('$').collect();
     if parts.len() != 3 || parts[0] != "sha256" {
         return false;
@@ -3089,12 +3424,150 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::security::constant_time_eq(a, b)
 }
+
+pub fn validate_public_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Public URL must be a valid https:// URL.".to_string())?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("Public URL must not contain credentials, query strings, or fragments.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Public URL is missing a hostname.".to_string())?;
+    let is_local = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]"
+    );
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_local => {}
+        _ => {
+            return Err(
+                "Public URL must use https:// (http:// is only allowed for localhost/127.0.0.1)."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+pub fn validate_https_meeting_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Meeting URL must be a valid https:// URL without spaces.".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Meeting URL must be a valid https:// URL.".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err("Meeting URL must start with https://.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_guest_email(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 254
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '<' | '>'))
+    {
+        return Err("Please enter a valid email address.".to_string());
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return Err("Please enter a valid email address.".to_string());
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return Err("Please enter a valid email address.".to_string());
+    }
+    trimmed
+        .parse::<lettre::Address>()
+        .map_err(|_| "Please enter a valid email address.".to_string())?;
+    Ok(trimmed.to_string())
+}
+
+pub fn sanitize_guest_text(raw: &str, max_chars: usize, single_line: bool) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: String = normalized
+        .chars()
+        .filter_map(|c| {
+            if c == '\0' {
+                return None;
+            }
+            if c == '\n' {
+                return if single_line { Some(' ') } else { Some('\n') };
+            }
+            if c.is_control() {
+                return None;
+            }
+            Some(c)
+        })
+        .collect();
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
+fn sanitize_audit_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            if let Some(h) = parsed.host_str() {
+                return h.to_ascii_lowercase();
+            }
+        }
+        return "invalid-url".to_string();
+    }
+    sanitize_guest_text(trimmed, 128, true).to_ascii_lowercase()
+}
+
+fn host_day_utc_bounds(instant_utc: DateTime<Utc>, host_tz_name: &str) -> (String, String) {
+    let tz = crate::slots::parse_tz(host_tz_name);
+    let local_date = instant_utc.with_timezone(&tz).date_naive();
+    let start_naive = local_date.and_hms_opt(0, 0, 0).expect("valid midnight");
+    let next_naive = (local_date + Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .expect("valid next midnight");
+    let start_utc = tz
+        .from_local_datetime(&start_naive)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| Utc.from_utc_datetime(&start_naive));
+    let end_utc = tz
+        .from_local_datetime(&next_naive)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| Utc.from_utc_datetime(&next_naive));
+    (start_utc.to_rfc3339(), end_utc.to_rfc3339())
+}
+
+#[cfg(unix)]
+fn restrict_db_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let perms = std::fs::Permissions::from_mode(0o600);
+    let _ = std::fs::set_permissions(path, perms.clone());
+    if let Some(s) = path.to_str() {
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = format!("{s}{suffix}");
+            if Path::new(&sidecar).exists() {
+                let _ = std::fs::set_permissions(sidecar, perms.clone());
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_db_file_permissions(_path: &Path) {}

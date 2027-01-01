@@ -73,11 +73,13 @@
           <div class="pipeline-actions">
             {% if sources_count > 0 %}
             <form method="post" action="/admin/calendars/refresh-all" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-xs">Refresh all</button>
             </form>
             {% endif %}
             {% if has_write_target && has_unsynced %}
             <form method="post" action="/admin/calendars/sync-existing" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-xs">Sync {{ unsynced_count }} pending</button>
             </form>
             {% endif %}
@@ -109,6 +111,7 @@
           <div class="pipeline-actions">
             {% if video_is_google_meet %}
             <form method="post" action="/admin/calendars/video" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="video_provider" value="jitsi">
               <button type="submit" class="btn btn-xs">Override: Auto-Jitsi</button>
             </form>
@@ -116,6 +119,7 @@
             {% else if video_is_jitsi %}
             {% if can_use_google_meet %}
             <form method="post" action="/admin/calendars/video" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="video_provider" value="google_meet">
               <button type="submit" class="btn btn-xs">Use Auto Google Meet</button>
             </form>
@@ -124,11 +128,13 @@
             {% else %}
             {% if can_use_google_meet %}
             <form method="post" action="/admin/calendars/video" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="video_provider" value="google_meet">
               <button type="submit" class="btn btn-xs">Auto Google Meet</button>
             </form>
             {% else %}
             <form method="post" action="/admin/calendars/video" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="video_provider" value="jitsi">
               <button type="submit" class="btn btn-xs">Switch to Auto-Jitsi</button>
             </form>
@@ -182,17 +188,20 @@
         <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;">
           {% if can_use_google_meet %}
           <form method="post" action="/admin/calendars/video" style="margin: 0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="video_provider" value="google_meet">
             <button type="submit" class="btn btn-sm{% if video_is_google_meet %} btn-primary{% endif %}">Auto Google Meet (Recommended)</button>
           </form>
           {% endif %}
           <form method="post" action="/admin/calendars/video" style="margin: 0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="video_provider" value="jitsi">
             <button type="submit" class="btn btn-sm{% if video_is_jitsi %} btn-primary{% endif %}">Auto-Jitsi Room (0 setup)</button>
           </form>
         </div>
 
         <form method="post" action="/admin/calendars/video">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="video_provider" value="static">
           <label for="static_video_url" style="display: block; font-size: 12px; font-weight: 500; color: var(--on-surface-variant); margin-bottom: 6px;">
             Or use a Personal Static Meeting URL (Zoom / Google Meet / Whereby)
@@ -225,6 +234,7 @@
         </div>
 
         <form method="post" action="/admin/calendars/notifications">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <div class="grid-2" style="gap: 16px;">
             <!-- Telegram Column -->
             <div class="drawer-subbox">
@@ -327,6 +337,7 @@
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
           {% if sources_count > 0 %}
           <form method="post" action="/admin/calendars/refresh-all" style="margin: 0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn btn-sm">Refresh all</button>
           </form>
           {% endif %}
@@ -364,6 +375,7 @@
 
           <div class="cal-source-actions">
             <form method="post" action="/admin/calendars/sources/{{ src.id }}/toggle" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="conflict-toggle-btn{% if src.check_conflicts %} is-on{% endif %}">
                 <span class="mini-switch" aria-hidden="true"><span></span></span>
                 <span>Check conflicts: {% if src.check_conflicts %}ON{% else %}OFF{% endif %}</span>
@@ -372,11 +384,13 @@
 
             {% if src.is_google && !src.is_write_target %}
             <form method="post" action="/admin/calendars/sources/{{ src.id }}/write-target" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-xs">Set as Write Target</button>
             </form>
             {% endif %}
 
             <form method="post" action="/admin/calendars/sources/{{ src.id }}/delete" style="margin: 0;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-xs btn-danger">Remove</button>
             </form>
           </div>
@@ -411,6 +425,7 @@
               </div>
 
               <form method="post" action="/admin/calendars/advanced">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <div class="grid-2" style="gap: 10px;">
                   <div class="field" style="margin: 0;">
                     <label for="google_client_id">Google OAuth Client ID</label>
@@ -445,6 +460,7 @@
           {% endif %}
 
           <form method="post" action="/admin/calendars/sources/ics" class="add-ics-inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <span style="font-size: 12px; font-weight: 500; white-space: nowrap;">+ Add iCal / .ics URL</span>
             <input name="label" type="text" placeholder="Label (e.g. iCloud, Proton)" style="width: 170px;">
             <input name="ics_url" type="url" required placeholder="https://...ics (Apple, Outlook 365, Proton, or Google)" class="mono" style="flex: 1; min-width: 200px; font-size: 12px;">
@@ -492,6 +508,7 @@
       <!-- Tab 1: Working Hours + Timezone & Guardrails -->
       <div data-sched-panel="hours" style="{% if schedule_tab == "overrides" %}display: none;{% endif %}">
         <form id="schedule-form" method="post" action="/admin/availability">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <div class="schedule-workspace-grid">
             <!-- Left: 7-Day Vertical Schedule -->
             <div class="schedule-list">
@@ -572,6 +589,7 @@
                   <div class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ ov.window_label }}</div>
                 </div>
                 <form method="post" action="/admin/availability/overrides/{{ ov.id }}/delete" style="margin: 0;">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                   <button type="submit" class="btn btn-xs btn-danger">Remove</button>
                 </form>
               </div>
@@ -583,6 +601,7 @@
           <div class="guardrails-panel">
             <h2 class="card-title" style="margin: 0 0 12px;">Block Date or Focus Window</h2>
             <form method="post" action="/admin/availability/overrides">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <div class="field">
                 <label for="ov_date">Date ({{ host_timezone }})</label>
                 <input id="ov_date" name="date" type="date" required value="{{ default_override_date }}" class="mono">
@@ -610,6 +629,58 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- Bot Protection: Cloudflare Turnstile for Guest Slot Bookings -->
+    <section id="bot-protection" class="card" aria-label="Bot protection and Cloudflare Turnstile">
+      <div class="card-header" style="margin-bottom: 14px; align-items: center;">
+        <div>
+          <h2 class="card-title" style="margin: 0 0 2px;">Bot Protection (Cloudflare Turnstile)</h2>
+          <p class="card-subtitle">Verify real visitors on guest slot bookings and reschedules with server-side Siteverify.</p>
+        </div>
+        {% if turnstile_active %}
+        <span class="badge badge-success">Turnstile Active</span>
+        {% else %}
+        <span class="badge">Built-in Rate Limit + Guard</span>
+        {% endif %}
+      </div>
+
+      <div class="agent-inset" style="margin-bottom: 14px;">
+        <div style="flex: 1; min-width: 240px;">
+          <div style="font-family: var(--font-display); font-weight: 700; font-size: 13px; margin-bottom: 2px;">
+            Set up Cloudflare Turnstile with your AI Agent (1 min)
+          </div>
+          <div style="font-size: 12px; color: var(--on-surface-variant);">
+            Expected Siteverify hostnames: <span class="mono">{{ expected_turnstile_hostnames_label }}</span> · Action: <span class="mono">book</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-copy="{{ agent_turnstile_prompt }}">Copy Turnstile Agent Prompt</button>
+      </div>
+
+      <form method="post" action="/admin/calendars/turnstile">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="grid-2" style="gap: 12px;">
+          <div class="field" style="margin: 0;">
+            <label for="turnstile_site_key">Turnstile Site Key</label>
+            <input id="turnstile_site_key" name="turnstile_site_key" type="text" value="{{ turnstile_site_key }}" placeholder="0x4AAAAAAA..." class="mono">
+          </div>
+          <div class="field" style="margin: 0;">
+            <label for="turnstile_secret_key">Turnstile Secret Key {% if has_turnstile_secret %}(saved — leave blank to keep){% endif %}</label>
+            <input id="turnstile_secret_key" name="turnstile_secret_key" type="password" placeholder="0x4AAAAAAA..." class="mono">
+          </div>
+        </div>
+        <div class="field" style="margin-top: 12px;">
+          <label for="turnstile_hostnames">Allowed Hostnames <span style="font-weight: 400;">(optional — defaults to {{ public_domain }})</span></label>
+          <input id="turnstile_hostnames" name="turnstile_hostnames" type="text" value="{{ turnstile_hostnames }}" placeholder="{{ public_domain }}" class="mono">
+        </div>
+        <label class="checkbox-row" style="margin-bottom: 12px;">
+          <input type="checkbox" name="turnstile_enabled" value="1" {% if turnstile_enabled %}checked{% endif %}>
+          <span>Require Cloudflare Turnstile verification before booking or rescheduling slots</span>
+        </label>
+        <div style="display: flex; justify-content: flex-end;">
+          <button type="submit" class="btn btn-primary btn-sm">Save Bot Protection</button>
+        </div>
+      </form>
     </section>
   </main>
 

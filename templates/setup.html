@@ -28,6 +28,10 @@
 
       <form method="post" action="/setup">
         <div class="field">
+          <label for="setup_token">One-Time Setup Token (printed in server startup logs)</label>
+          <input id="setup_token" name="setup_token" type="text" required value="{{ setup_token }}" placeholder="Paste the 32-char token from server logs" class="mono">
+        </div>
+        <div class="field">
           <label for="host_name">Your Name</label>
           <input id="host_name" name="host_name" type="text" required value="{{ host_name }}" placeholder="Alex Carter">
         </div>

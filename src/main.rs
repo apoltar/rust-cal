@@ -30,7 +30,7 @@ struct Cli {
     public_url: String,
 
     /// Optional admin password for non-interactive headless bootstrap
-    #[arg(long, env = "RUSTCAL_ADMIN_PASSWORD")]
+    #[arg(long, env = "RUSTCAL_ADMIN_PASSWORD", hide_env_values = true)]
     admin_password: Option<String>,
 
     /// Optional owner display name for headless bootstrap
@@ -40,6 +40,18 @@ struct Cli {
     /// Optional owner notification email for headless bootstrap
     #[arg(long, env = "RUSTCAL_HOST_EMAIL")]
     host_email: Option<String>,
+
+    /// Optional Cloudflare Turnstile site key for guest booking bot protection
+    #[arg(long, env = "RUSTCAL_TURNSTILE_SITE_KEY")]
+    turnstile_site_key: Option<String>,
+
+    /// Optional Cloudflare Turnstile secret key for server-side siteverify
+    #[arg(long, env = "RUSTCAL_TURNSTILE_SECRET", hide_env_values = true)]
+    turnstile_secret_key: Option<String>,
+
+    /// Optional comma-separated allowed hostnames for Cloudflare Turnstile siteverify
+    #[arg(long, env = "RUSTCAL_TURNSTILE_HOSTNAMES")]
+    turnstile_hostnames: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -52,12 +64,18 @@ enum Commands {
         db: PathBuf,
         #[arg(long, env = "RUSTCAL_PUBLIC_URL", default_value = "http://127.0.0.1:3000")]
         public_url: String,
-        #[arg(long, env = "RUSTCAL_ADMIN_PASSWORD")]
+        #[arg(long, env = "RUSTCAL_ADMIN_PASSWORD", hide_env_values = true)]
         admin_password: Option<String>,
         #[arg(long, env = "RUSTCAL_HOST_NAME")]
         host_name: Option<String>,
         #[arg(long, env = "RUSTCAL_HOST_EMAIL")]
         host_email: Option<String>,
+        #[arg(long, env = "RUSTCAL_TURNSTILE_SITE_KEY")]
+        turnstile_site_key: Option<String>,
+        #[arg(long, env = "RUSTCAL_TURNSTILE_SECRET", hide_env_values = true)]
+        turnstile_secret_key: Option<String>,
+        #[arg(long, env = "RUSTCAL_TURNSTILE_HOSTNAMES")]
+        turnstile_hostnames: Option<String>,
     },
     /// Run the MCP server over stdio (for local Claude Desktop / Cursor / Antigravity)
     Mcp {
@@ -99,7 +117,23 @@ async fn main() {
             admin_password,
             host_name,
             host_email,
-        }) => run_serve(bind, db, public_url, admin_password, host_name, host_email).await,
+            turnstile_site_key,
+            turnstile_secret_key,
+            turnstile_hostnames,
+        }) => {
+            run_serve(
+                bind,
+                db,
+                public_url,
+                admin_password,
+                host_name,
+                host_email,
+                turnstile_site_key,
+                turnstile_secret_key,
+                turnstile_hostnames,
+            )
+            .await
+        }
         None => {
             run_serve(
                 cli.bind,
@@ -108,6 +142,9 @@ async fn main() {
                 cli.admin_password,
                 cli.host_name,
                 cli.host_email,
+                cli.turnstile_site_key,
+                cli.turnstile_secret_key,
+                cli.turnstile_hostnames,
             )
             .await
         }
@@ -140,6 +177,7 @@ async fn main() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_serve(
     bind: String,
     db_path: PathBuf,
@@ -147,6 +185,9 @@ async fn run_serve(
     admin_password: Option<String>,
     host_name: Option<String>,
     host_email: Option<String>,
+    turnstile_site_key: Option<String>,
+    turnstile_secret_key: Option<String>,
+    turnstile_hostnames: Option<String>,
 ) {
     let database = Database::open(&db_path).expect("failed to open SQLite database");
     let clean_url = public_url.trim_end_matches('/').to_string();
@@ -166,7 +207,22 @@ async fn run_serve(
             .expect("failed to bootstrap admin password");
     }
 
+    let ts_site = turnstile_site_key.or_else(|| std::env::var("TURNSTILE_SITE_KEY").ok());
+    let ts_secret = turnstile_secret_key.or_else(|| std::env::var("TURNSTILE_SECRET").ok());
+    let ts_hosts = turnstile_hostnames.or_else(|| std::env::var("TURNSTILE_HOSTNAMES").ok());
+    if ts_site.is_some() && ts_secret.is_some() {
+        database
+            .ensure_turnstile_from_env(ts_site.as_deref(), ts_secret.as_deref(), ts_hosts.as_deref())
+            .expect("failed to persist Cloudflare Turnstile config");
+    }
+
+    let is_initialized = database
+        .get_settings()
+        .map(|s| s.initialized)
+        .unwrap_or(false);
+
     let state = AppState::new(database);
+    let setup_token = state.security.setup_token.clone();
     let app = web::router(state);
 
     let addr: SocketAddr = bind
@@ -180,15 +236,23 @@ async fn run_serve(
         db_path.display(),
         clean_url
     );
+    if !is_initialized {
+        eprintln!(
+            "First-run setup is locked with a one-time token:\n  Token: {setup_token}\n  URL:   {clean_url}/setup?token={setup_token}"
+        );
+    }
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind TCP listener");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("HTTP server error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("HTTP server error");
 }
 
 async fn shutdown_signal() {

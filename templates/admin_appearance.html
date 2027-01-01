@@ -30,11 +30,14 @@
     <div class="banner banner-success">{{ flash }}</div>
     {% endif %}
 
-    <form id="reset-appearance-form" method="post" action="/admin/appearance/reset" style="display: none;"></form>
+    <form id="reset-appearance-form" method="post" action="/admin/appearance/reset" style="display: none;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    </form>
 
     <div class="appearance-grid">
       <!-- Left Column: Customization Controls -->
       <form id="appearance-form" method="post" action="/admin/appearance" class="appearance-controls">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" id="avatar-data-uri-input" name="avatar_data_uri" value="">
         <input type="hidden" id="avatar-filename-input" name="avatar_filename" value="{{ avatar_filename }}">
         <input type="hidden" id="clear-avatar-input" name="clear_avatar" value="0">

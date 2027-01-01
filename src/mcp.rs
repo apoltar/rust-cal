@@ -396,6 +396,12 @@ fn execute_tool(
             let new_start = DateTime::parse_from_rfc3339(new_start_s)
                 .map_err(|_| (-32602, "Invalid new_start_rfc3339".to_string()))?
                 .with_timezone(&Utc);
+            if new_start <= Utc::now() {
+                return Err((
+                    -32602,
+                    "new_start_rfc3339 must be in the future".to_string(),
+                ));
+            }
 
             let (updated, settings, meeting) = {
                 let mut db = state

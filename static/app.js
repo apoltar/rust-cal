@@ -68,6 +68,16 @@
     curSwap.innerHTML = nextSwap.innerHTML;
     loadMonthSlotsMap();
 
+    if (window.turnstile && typeof window.turnstile.render === "function") {
+      curSwap.querySelectorAll(".cf-turnstile").forEach(function (el) {
+        if (!el.childElementCount) {
+          try {
+            window.turnstile.render(el);
+          } catch (_) {}
+        }
+      });
+    }
+
     ["guest_name", "guest_email", "topic"].forEach(function (id) {
       var el = document.getElementById(id);
       if (el && savedFields[id]) el.value = savedFields[id];
