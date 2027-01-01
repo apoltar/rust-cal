@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if is_cancelled %}Booking Cancelled{% else %}Meeting Confirmed{% endif %} — RustCal</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="page-shell">
+  <header class="topbar">
+    <a class="brand" href="/{{ meeting_slug }}">
+      <span class="brand-mark">RC</span>
+      <span>RustCal</span>
+      <span class="slug-pill">/{{ meeting_slug }}</span>
+    </a>
+    {% if from_burn_link %}
+    <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">1-time invite · burned</span>
+    {% endif %}
+  </header>
+
+  <main class="container container-narrow">
+    <section class="card">
+      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
+        {% if is_cancelled %}
+        <span class="badge badge-error">Cancelled</span>
+        {% else %}
+        <span class="badge badge-success">Confirmed</span>
+        {% endif %}
+        <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">Ref #{{ reference }}</span>
+      </div>
+
+      <h1 class="card-title" style="font-size: 24px;">
+        {% if is_cancelled %}Booking Cancelled{% else %}Meeting Confirmed{% endif %}
+      </h1>
+      <p class="card-subtitle" style="margin-bottom: 18px;">
+        {% if is_cancelled %}
+          This time slot has been released and is available again.
+        {% else if from_burn_link %}
+          Your 1-time invite has been redeemed and this session is locked in.
+        {% else %}
+          Your session is booked in SQLite and calendar invites have been dispatched.
+        {% endif %}
+      </p>
+
+      <div style="padding: 14px; border-radius: var(--radius); background: var(--surface-low); border: 1px solid var(--outline-variant); margin-bottom: 14px;">
+        <div style="font-weight: 600; margin-bottom: 4px;">{{ meeting_title }} · {{ duration_minutes }} min</div>
+        <div class="mono" style="font-size: 13px; color: var(--on-surface-variant);">{{ formatted_time }}</div>
+      </div>
+
+      <div class="grid-2" style="gap: 12px; margin-bottom: 16px;">
+        <div style="padding: 12px; border: 1px solid var(--outline-variant); border-radius: var(--radius);">
+          <div style="font-size: 12px; color: var(--on-surface-variant);">Host</div>
+          <div style="font-weight: 600;">{{ host_name }}</div>
+        </div>
+        <div style="padding: 12px; border: 1px solid var(--outline-variant); border-radius: var(--radius);">
+          <div style="font-size: 12px; color: var(--on-surface-variant);">Guest</div>
+          <div style="font-weight: 600;">{{ guest_name }}</div>
+        </div>
+      </div>
+
+      {% if !is_cancelled %}
+      <div class="field">
+        <label>Meeting link</label>
+        <div class="copy-bar">
+          <span class="mono" style="font-size: 13px;">{{ video_url }}</span>
+          <button type="button" class="btn btn-sm" data-copy="{{ video_url }}">Copy</button>
+        </div>
+      </div>
+
+      <div class="grid-2" style="gap: 10px; margin: 16px 0;">
+        <a class="btn btn-full" href="/b/{{ manage_token }}/ics">Download .ics</a>
+        <a class="btn btn-full" href="{{ google_cal_url }}" target="_blank" rel="noopener">Add to Google Calendar</a>
+      </div>
+
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 14px; border-top: 1px solid var(--outline-variant); flex-wrap: wrap;">
+        <span style="font-size: 13px; color: var(--on-surface-variant);">Need to make a change?</span>
+        <div style="display: flex; gap: 8px;">
+          <a class="btn btn-sm" href="/{{ meeting_slug }}?reschedule={{ manage_token }}&tz={{ guest_timezone }}">Reschedule</a>
+          <form method="post" action="/b/{{ manage_token }}/cancel" style="margin: 0;">
+            <button type="submit" class="btn btn-sm btn-danger">Cancel Booking</button>
+          </form>
+        </div>
+      </div>
+
+      <p style="margin: 14px 0 0; font-size: 12px; color: var(--on-surface-variant);">
+        A calendar invite (.ics) has been sent to both participants.
+      </p>
+      {% endif %}
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
+    <span>Rust + SQLite</span>
+  </footer>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

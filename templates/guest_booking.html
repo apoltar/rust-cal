@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ meeting_title }} — {{ host_name }} · RustCal</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="page-shell">
+  <header class="topbar">
+    <a class="brand" href="/{{ meeting_slug }}">
+      <span class="brand-mark">RC</span>
+      <span>RustCal</span>
+      <span class="slug-pill">/{{ meeting_slug }}</span>
+    </a>
+    {% if has_burn_link %}
+    <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">1-time invite · #{{ burn_token_short }}</span>
+    {% endif %}
+  </header>
+
+  <main class="container">
+    {% if has_burn_link %}
+    <div class="banner banner-warning">
+      <span>
+        Personal 1-time invite for <strong>{{ burn_guest_name }}</strong> · Link expires after booking{% if evening_override %} · Evening slots unlocked{% endif %}
+      </span>
+    </div>
+    {% endif %}
+
+    {% if is_reschedule %}
+    <div class="banner banner-info">
+      <span>Rescheduling booking <strong class="mono">{{ reschedule_ref }}</strong> — pick a new date and time below.</span>
+    </div>
+    {% endif %}
+
+    {% if !error.is_empty() %}
+    <div class="banner banner-error">{{ error }}</div>
+    {% endif %}
+
+    <section class="booking-card">
+      <!-- Column 1: Host & Meeting Details -->
+      <div class="booking-col">
+        <div class="host-header">
+          <div class="avatar">{{ host_initial }}</div>
+          <div>
+            <div style="font-size: 12px; color: var(--on-surface-variant);">Host</div>
+            <div style="font-weight: 600;">{{ host_name }}</div>
+          </div>
+        </div>
+
+        <h1 class="meeting-title">{{ meeting_title }}</h1>
+
+        <div class="meta-stack">
+          <span class="badge mono">{{ duration_minutes }} min</span>
+          <span class="badge">{{ location_label }}</span>
+        </div>
+
+        <p style="color: var(--on-surface-variant); margin: 0 0 20px; font-size: 13px;">
+          {{ meeting_description }}
+        </p>
+
+        <div class="field">
+          <label for="guest-tz-select">Your timezone</label>
+          <select id="guest-tz-select" name="tz">
+            {% for tz in timezones %}
+            <option value="{{ tz.name }}" {% if tz.selected %}selected{% endif %}>{{ tz.name }}</option>
+            {% endfor %}
+          </select>
+          {% if !initial_tz_compare.is_empty() %}
+          <div class="tz-compare" id="tz-compare-text" data-host="{{ host_name }}">
+            {{ initial_tz_compare }}
+          </div>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- Column 2: Month Calendar Grid -->
+      <div class="booking-col">
+        <div class="month-header">
+          <h2 class="month-title">{{ month_label }}</h2>
+          <div class="month-nav">
+            <a class="icon-btn" href="{{ prev_month_url }}" aria-label="Previous month">&lsaquo;</a>
+            <a class="icon-btn" href="{{ next_month_url }}" aria-label="Next month">&rsaquo;</a>
+          </div>
+        </div>
+
+        <div class="cal-grid">
+          <div class="cal-dow">Mon</div>
+          <div class="cal-dow">Tue</div>
+          <div class="cal-dow">Wed</div>
+          <div class="cal-dow">Thu</div>
+          <div class="cal-dow">Fri</div>
+          <div class="cal-dow">Sat</div>
+          <div class="cal-dow">Sun</div>
+
+          {% for cell in calendar_cells %}
+            {% if cell.is_empty %}
+              <div class="cal-day"></div>
+            {% else if cell.is_selected %}
+              <a class="cal-day avail selected" href="{{ cell.url }}">{{ cell.day_num }}</a>
+            {% else if cell.is_available %}
+              <a class="cal-day avail" href="{{ cell.url }}">{{ cell.day_num }}</a>
+            {% else %}
+              <div class="cal-day">{{ cell.day_num }}</div>
+            {% endif %}
+          {% endfor %}
+        </div>
+      </div>
+
+      <!-- Column 3: Available Slots & Inline Booking Form -->
+      <div class="booking-col">
+        <div style="display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px;">
+          <h3 style="margin: 0; font-family: var(--font-display); font-size: 16px;">{{ selected_date_label }}</h3>
+          <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ slots_count }} slots</span>
+        </div>
+
+        {% if slots.is_empty() %}
+        <div class="banner banner-info">No open slots on this date. Pick another highlighted day.</div>
+        {% else %}
+        <div class="slots-grid">
+          {% for slot in slots %}
+          <button
+            type="button"
+            class="slot-pill{% if slot.is_override %} override{% endif %}{% if slot.is_selected %} selected{% endif %}"
+            data-slot-rfc="{{ slot.start_rfc3339 }}"
+            data-guest-time="{{ slot.guest_label }}"
+            data-host-time="{{ slot.host_label }}"
+          >
+            {{ slot.guest_label }}{% if slot.is_override %} · Evening override{% endif %}
+          </button>
+          {% endfor %}
+        </div>
+
+        <form method="post" action="/{{ meeting_slug }}/book">
+          <input type="hidden" id="selected-slot-input" name="slot" value="{{ selected_slot_rfc }}">
+          <input type="hidden" name="guest_timezone" value="{{ guest_timezone }}">
+          <input type="hidden" name="burn_token" value="{{ burn_token }}">
+          <input type="hidden" name="reschedule_token" value="{{ reschedule_token }}">
+
+          {% if !is_reschedule %}
+          <div class="field">
+            <label for="guest_name">Name</label>
+            <input id="guest_name" name="guest_name" type="text" required value="{{ prefill_name }}" placeholder="Your name">
+          </div>
+          <div class="field">
+            <label for="guest_email">Email</label>
+            <input id="guest_email" name="guest_email" type="email" required value="{{ prefill_email }}" placeholder="you@domain.com">
+          </div>
+          <div class="field">
+            <label for="topic">Topic / Context (optional)</label>
+            <textarea id="topic" name="topic" placeholder="Share a repo link, agenda, or questions..."></textarea>
+          </div>
+          {% endif %}
+
+          <button type="submit" class="btn btn-primary btn-full">
+            {% if is_reschedule %}Confirm New Time{% else %}Confirm Booking{% endif %}
+          </button>
+        </form>
+        {% endif %}
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
+    <span>Rust + SQLite</span>
+  </footer>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

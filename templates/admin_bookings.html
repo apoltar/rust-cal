@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bookings & Burn Links — RustCal</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="page-shell">
+  <header class="topbar">
+    <a class="brand" href="/admin"><span class="brand-mark">RC</span><span>RustCal</span></a>
+    <nav class="admin-nav">
+      <a class="nav-tab active" href="/admin">Bookings &amp; Links</a>
+      <a class="nav-tab" href="/admin/calendars">Calendars &amp; Mode</a>
+      <a class="nav-tab" href="/admin/mcp">MCP &amp; Agent</a>
+    </nav>
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <span class="host-status"><span class="dot-green"></span>{{ host_label }}</span>
+      <form method="post" action="/admin/logout" style="margin: 0;">
+        <button type="submit" class="btn btn-sm">Sign Out</button>
+      </form>
+    </div>
+  </header>
+
+  <main class="container">
+    {% if !flash.is_empty() %}
+    <div class="banner banner-success">
+      <span>{{ flash }}</span>
+      {% if !flash_copy_url.is_empty() %}
+      <button type="button" class="btn btn-sm" data-copy="{{ flash_copy_url }}">Copy Link</button>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    <!-- Mint 1-Time Burn Link -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h1 class="card-title">Generate 1-Time Burn Link</h1>
+          <p class="card-subtitle">Mint a single-use invite URL stored in SQLite that expires immediately after booking.</p>
+        </div>
+        <span class="badge mono">POST /admin/links</span>
+      </div>
+
+      <form method="post" action="/admin/links" class="inline-form-row">
+        <div class="field" style="margin: 0;">
+          <label for="guest_name">Guest Name</label>
+          <input id="guest_name" name="guest_name" type="text" required placeholder="Dmitry">
+        </div>
+        <div class="field" style="margin: 0;">
+          <label for="meeting_slug">Meeting Type</label>
+          <select id="meeting_slug" name="meeting_slug">
+            {% for mt in meeting_types %}
+            <option value="{{ mt.slug }}">{{ mt.duration_minutes }} min · {{ mt.title }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <label class="checkbox-row" style="padding-bottom: 10px;">
+          <input type="checkbox" name="evening_override" value="1">
+          <span>Unlock evening override (18:00–21:00)</span>
+        </label>
+        <button type="submit" class="btn btn-primary">Create 1-Time Link</button>
+      </form>
+    </section>
+
+    <!-- Active 1-Time Links -->
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">Active 1-Time Links</h2>
+        <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ burn_links.len() }} links</span>
+      </div>
+
+      {% if burn_links.is_empty() %}
+      <p class="card-subtitle">No 1-time invite links minted yet.</p>
+      {% else %}
+      <table class="data-table desktop-table">
+        <thead>
+          <tr>
+            <th>Link URL</th>
+            <th>For</th>
+            <th>Rule Override</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for link in burn_links %}
+          <tr>
+            <td>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span class="mono{% if link.is_burned %} burned-url{% endif %}" style="font-size: 13px;">{{ link.short_url }}</span>
+                {% if !link.is_burned %}
+                <button type="button" class="btn btn-sm" data-copy="{{ link.full_url }}">Copy</button>
+                {% endif %}
+              </div>
+            </td>
+            <td>{{ link.guest_name }}</td>
+            <td>
+              {% if link.evening_override %}
+              <span class="badge badge-warning">Evening 18:00–21:00</span>
+              {% else %}
+              <span class="badge">Standard</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if link.is_burned %}
+              <span class="badge badge-success">Burned</span>
+              {% else %}
+              <span class="badge">Waiting</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <div class="mobile-list">
+        {% for link in burn_links %}
+        <div class="mobile-item-card">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+            <strong>{{ link.guest_name }}</strong>
+            <div style="display: flex; gap: 6px;">
+              {% if link.evening_override %}
+              <span class="badge badge-warning">18:00–21:00</span>
+              {% endif %}
+              {% if link.is_burned %}
+              <span class="badge badge-success">Burned</span>
+              {% else %}
+              <span class="badge">Waiting</span>
+              {% endif %}
+            </div>
+          </div>
+          <div class="copy-bar">
+            <span class="mono{% if link.is_burned %} burned-url{% endif %}" style="font-size: 12px;">{{ link.short_url }}</span>
+            {% if !link.is_burned %}
+            <button type="button" class="btn btn-sm" data-copy="{{ link.full_url }}">Copy</button>
+            {% endif %}
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
+
+    <!-- Upcoming Scheduled Bookings -->
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">Upcoming Scheduled Bookings</h2>
+        <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ bookings.len() }} upcoming</span>
+      </div>
+
+      {% if bookings.is_empty() %}
+      <p class="card-subtitle">No upcoming bookings yet. Share <a href="/30m" class="mono">{{ public_booking_url }}</a> to get started.</p>
+      {% else %}
+      <table class="data-table desktop-table">
+        <thead>
+          <tr>
+            <th>Guest</th>
+            <th>Date &amp; Time</th>
+            <th>Sync Adapter</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for b in bookings %}
+          <tr>
+            <td>
+              <div style="font-weight: 600;">{{ b.guest_name }}</div>
+              <div class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ b.guest_email }}</div>
+            </td>
+            <td class="mono" style="font-size: 13px;">{{ b.time_label }}</td>
+            <td><span class="badge">{{ b.adapter_label }}</span></td>
+            <td>
+              <div style="display: flex; gap: 6px;">
+                <a class="btn btn-sm" href="/{{ b.meeting_slug }}?reschedule={{ b.manage_token }}">Reschedule</a>
+                <form method="post" action="/admin/bookings/{{ b.id }}/cancel" style="margin: 0;">
+                  <button type="submit" class="btn btn-sm btn-danger">Cancel</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <div class="mobile-list">
+        {% for b in bookings %}
+        <div class="mobile-item-card">
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 6px;">
+            <div>
+              <div style="font-weight: 600;">{{ b.guest_name }}</div>
+              <div class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ b.guest_email }}</div>
+            </div>
+            <span class="badge">{{ b.adapter_label }}</span>
+          </div>
+          <div class="mono" style="font-size: 12px; margin-bottom: 10px;">{{ b.time_label }}</div>
+          <div class="grid-2" style="gap: 8px; grid-template-columns: 1fr 1fr;">
+            <a class="btn btn-sm btn-full" href="/{{ b.meeting_slug }}?reschedule={{ b.manage_token }}">Reschedule</a>
+            <form method="post" action="/admin/bookings/{{ b.id }}/cancel" style="margin: 0;">
+              <button type="submit" class="btn btn-sm btn-danger btn-full">Cancel</button>
+            </form>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
+    <span>Rust + SQLite</span>
+  </footer>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

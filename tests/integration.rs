@@ -1,0 +1,424 @@
+use chrono::{Duration, NaiveDate, TimeZone, Utc};
+use rustcal::db::{BookingError, Database, NewBookingRequest};
+use rustcal::ics::{generate_booking_ics, parse_busy_intervals};
+use rustcal::mcp::{handle_jsonrpc, parse_scopes};
+use rustcal::outbound::OutboundClient;
+use rustcal::slots::{compute_slots_for_date, parse_tz};
+use rustcal::AppState;
+use serde_json::json;
+
+#[test]
+fn slot_engine_respects_timezone_buffer_daily_cap_and_evening_override() {
+    let mut db = Database::open_in_memory().expect("in-memory db");
+    let settings = db.get_settings().expect("settings");
+    let rules = db.list_availability_rules().expect("rules");
+    let host_tz = parse_tz("Europe/Berlin");
+    let guest_tz = parse_tz("America/New_York");
+
+    // Pick a future Thursday (2027-01-14 is Thursday)
+    let date = NaiveDate::from_ymd_opt(2027, 1, 14).unwrap();
+    let now = Utc.with_ymd_and_hms(2027, 1, 10, 12, 0, 0).unwrap();
+
+    let standard_slots = compute_slots_for_date(
+        date,
+        host_tz,
+        guest_tz,
+        &rules,
+        &[],
+        &[],
+        30,
+        settings.buffer_minutes,
+        settings.daily_cap,
+        false,
+        now,
+        None,
+    );
+    assert!(!standard_slots.is_empty());
+    assert!(standard_slots.iter().all(|s| !s.is_override));
+
+    // Evening override unlocks 18:00-21:00 Berlin slots
+    let override_slots = compute_slots_for_date(
+        date,
+        host_tz,
+        guest_tz,
+        &rules,
+        &[],
+        &[],
+        30,
+        settings.buffer_minutes,
+        settings.daily_cap,
+        true,
+        now,
+        None,
+    );
+    assert!(override_slots.len() > standard_slots.len());
+    assert!(override_slots.iter().any(|s| s.is_override && s.host_label == "19:00"));
+
+    // Confirm timezone offset conversion (Berlin UTC+1 vs New York UTC-5 in January = 6h diff)
+    let fourteen_berlin = override_slots
+        .iter()
+        .find(|s| s.host_label == "14:00")
+        .expect("14:00 Berlin slot");
+    assert_eq!(fourteen_berlin.guest_label, "08:00");
+
+    // Book that slot and verify buffer removes adjacent slot
+    let booking = db
+        .create_booking_atomic(
+            NewBookingRequest {
+                meeting_slug: "30m".to_string(),
+                guest_name: "Dmitry".to_string(),
+                guest_email: "dmitry@example.com".to_string(),
+                guest_timezone: "America/New_York".to_string(),
+                topic: "Sync".to_string(),
+                start_utc: fourteen_berlin.start_utc,
+                end_utc: fourteen_berlin.end_utc,
+                video_url: "https://meet.jit.si/test".to_string(),
+                sync_adapter: "ics_jitsi".to_string(),
+                google_event_id: None,
+                burn_link_token: None,
+            },
+            10,
+            4,
+        )
+        .expect("booking created");
+
+    let after_booking = compute_slots_for_date(
+        date,
+        host_tz,
+        guest_tz,
+        &rules,
+        &[booking],
+        &[],
+        30,
+        10,
+        4,
+        false,
+        now,
+        None,
+    );
+    assert!(!after_booking.iter().any(|s| s.host_label == "14:00"));
+    assert!(!after_booking.iter().any(|s| s.host_label == "13:30"));
+    assert!(!after_booking.iter().any(|s| s.host_label == "14:30"));
+
+    // Daily cap = 1 should block all slots on that day
+    let capped = compute_slots_for_date(
+        date,
+        host_tz,
+        guest_tz,
+        &rules,
+        &db.list_bookings(false, 10).unwrap(),
+        &[],
+        30,
+        10,
+        1,
+        false,
+        now,
+        None,
+    );
+    assert!(capped.is_empty());
+}
+
+#[test]
+fn burn_link_redeems_once_and_prevents_double_booking() {
+    let mut db = Database::open_in_memory().expect("db");
+    let link = db
+        .create_burn_link("30m", "Dmitry", true)
+        .expect("burn link");
+    assert_eq!(link.status, "waiting");
+
+    let start = Utc.with_ymd_and_hms(2027, 1, 14, 13, 0, 0).unwrap();
+    let end = start + Duration::minutes(30);
+
+    let first = db
+        .create_booking_atomic(
+            NewBookingRequest {
+                meeting_slug: "30m".to_string(),
+                guest_name: "Dmitry".to_string(),
+                guest_email: "dmitry@example.com".to_string(),
+                guest_timezone: "Europe/Berlin".to_string(),
+                topic: "Architecture".to_string(),
+                start_utc: start,
+                end_utc: end,
+                video_url: "https://meet.jit.si/rc-1".to_string(),
+                sync_adapter: "ics_jitsi".to_string(),
+                google_event_id: None,
+                burn_link_token: Some(link.token.clone()),
+            },
+            10,
+            4,
+        )
+        .expect("first booking succeeds");
+
+    // Burn link must now be burned
+    let refreshed = db.get_burn_link_by_token(&link.token).unwrap().unwrap();
+    assert_eq!(refreshed.status, "burned");
+    assert_eq!(refreshed.booking_id, Some(first.id));
+
+    // Second attempt using same burn link fails with BurnLinkAlreadyUsed returning manage_token
+    let second_burn = db.create_booking_atomic(
+        NewBookingRequest {
+            meeting_slug: "30m".to_string(),
+            guest_name: "Attacker".to_string(),
+            guest_email: "other@example.com".to_string(),
+            guest_timezone: "Europe/Berlin".to_string(),
+            topic: String::new(),
+            start_utc: start + Duration::hours(2),
+            end_utc: end + Duration::hours(2),
+            video_url: "https://meet.jit.si/rc-2".to_string(),
+            sync_adapter: "ics_jitsi".to_string(),
+            google_event_id: None,
+            burn_link_token: Some(link.token.clone()),
+        },
+        10,
+        4,
+    );
+    match second_burn {
+        Err(BookingError::BurnLinkAlreadyUsed(tok)) => assert_eq!(tok, first.manage_token),
+        other => panic!("expected BurnLinkAlreadyUsed, got {other:?}"),
+    }
+
+    // Double booking overlapping same time without burn link must also fail
+    let overlap = db.create_booking_atomic(
+        NewBookingRequest {
+            meeting_slug: "30m".to_string(),
+            guest_name: "Someone".to_string(),
+            guest_email: "someone@example.com".to_string(),
+            guest_timezone: "Europe/Berlin".to_string(),
+            topic: String::new(),
+            start_utc: start + Duration::minutes(15),
+            end_utc: end + Duration::minutes(15),
+            video_url: "https://meet.jit.si/rc-3".to_string(),
+            sync_adapter: "ics_jitsi".to_string(),
+            google_event_id: None,
+            burn_link_token: None,
+        },
+        10,
+        4,
+    );
+    assert!(matches!(overlap, Err(BookingError::SlotUnavailable(_))));
+}
+
+#[test]
+fn hybrid_mode_switch_preserves_all_bookings_and_rules() {
+    let mut db = Database::open_in_memory().expect("db");
+    let start = Utc.with_ymd_and_hms(2027, 2, 10, 10, 0, 0).unwrap();
+    let booking = db
+        .create_booking_atomic(
+            NewBookingRequest {
+                meeting_slug: "30m".to_string(),
+                guest_name: "Elena".to_string(),
+                guest_email: "elena@example.com".to_string(),
+                guest_timezone: "UTC".to_string(),
+                topic: "Hybrid test".to_string(),
+                start_utc: start,
+                end_utc: start + Duration::minutes(30),
+                video_url: "https://meet.jit.si/elena".to_string(),
+                sync_adapter: "ics_jitsi".to_string(),
+                google_event_id: None,
+                burn_link_token: None,
+            },
+            10,
+            4,
+        )
+        .expect("booking");
+
+    db.set_calendar_mode("advanced").expect("switch to advanced");
+    assert_eq!(db.get_settings().unwrap().calendar_mode, "advanced");
+    assert_eq!(db.list_bookings(false, 10).unwrap().len(), 1);
+    assert_eq!(db.list_unsynced_upcoming_bookings().unwrap().len(), 1);
+
+    db.set_calendar_mode("simple").expect("switch back to simple");
+    assert_eq!(db.get_settings().unwrap().calendar_mode, "simple");
+    let still_there = db.get_booking_by_id(booking.id).unwrap().unwrap();
+    assert_eq!(still_there.reference, booking.reference);
+    assert_eq!(db.list_availability_rules().unwrap().len(), 7);
+}
+
+#[test]
+fn ics_generate_and_parse_round_trip() {
+    let mut db = Database::open_in_memory().expect("db");
+    let settings = db.get_settings().unwrap();
+    let meeting = db.get_meeting_type_by_slug("30m").unwrap().unwrap();
+    let start = Utc.with_ymd_and_hms(2027, 3, 4, 15, 0, 0).unwrap();
+    let end = start + Duration::minutes(30);
+    let booking = db
+        .create_booking_atomic(
+            NewBookingRequest {
+                meeting_slug: "30m".to_string(),
+                guest_name: "Sora".to_string(),
+                guest_email: "sora@example.com".to_string(),
+                guest_timezone: "UTC".to_string(),
+                topic: "ICS test".to_string(),
+                start_utc: start,
+                end_utc: end,
+                video_url: "https://meet.google.com/abc-defg-hij".to_string(),
+                sync_adapter: "google_oauth".to_string(),
+                google_event_id: None,
+                burn_link_token: None,
+            },
+            10,
+            4,
+        )
+        .unwrap();
+
+    let ics = generate_booking_ics(&booking, &meeting, &settings, false);
+    assert!(ics.contains("BEGIN:VCALENDAR"));
+    assert!(ics.contains("METHOD:REQUEST"));
+    assert!(ics.contains("DTSTART:20270304T150000Z"));
+
+    let intervals = parse_busy_intervals(&ics, parse_tz("UTC"));
+    assert_eq!(intervals.len(), 1);
+    assert_eq!(intervals[0].0, start);
+    assert_eq!(intervals[0].1, end);
+}
+
+#[test]
+fn mcp_jsonrpc_tools_and_scope_enforcement() {
+    let db = Database::open_in_memory().expect("db");
+    let state = AppState::new(db);
+
+    let full_scopes = parse_scopes("read:slots,read:bookings,write:burn_links,write:bookings");
+    let read_only = parse_scopes("read:slots");
+
+    // 1. initialize
+    let init = handle_jsonrpc(
+        &state,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+        &full_scopes,
+    )
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "rustcal");
+
+    // 2. tools/list
+    let tools = handle_jsonrpc(
+        &state,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        &full_scopes,
+    )
+    .unwrap();
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 5);
+
+    // 3. Scope enforcement: read-only token denied create_burn_link
+    let denied = handle_jsonrpc(
+        &state,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "create_burn_link",
+                "arguments": { "guest_name": "Dmitry", "evening_override": true }
+            }
+        }),
+        &read_only,
+    )
+    .unwrap();
+    assert_eq!(denied["error"]["code"], -32003);
+
+    // 4. Full scope creates burn link and blocks focus time
+    let created = handle_jsonrpc(
+        &state,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "create_burn_link",
+                "arguments": { "guest_name": "Dmitry", "evening_override": true }
+            }
+        }),
+        &full_scopes,
+    )
+    .unwrap();
+    let payload_text = created["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(payload_text.contains("Dmitry"));
+    assert!(payload_text.contains("?t="));
+
+    let blocked = handle_jsonrpc(
+        &state,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "block_focus_time",
+                "arguments": {
+                    "start_rfc3339": "2027-04-01T09:00:00Z",
+                    "end_rfc3339": "2027-04-01T11:00:00Z",
+                    "title": "Compiler work"
+                }
+            }
+        }),
+        &full_scopes,
+    )
+    .unwrap();
+    assert_eq!(blocked["result"]["isError"], false);
+}
+
+#[test]
+fn outbound_allowlist_blocks_unknown_and_ssrf_hosts_and_logs_audit() {
+    let db = Database::open_in_memory().expect("db");
+    let settings = db.get_settings().unwrap();
+    let client = OutboundClient::new();
+
+    // Unlisted external host must be denied
+    let denied_ext = client.check_url_allowed(
+        "https://evil.example.org/exfil",
+        &settings,
+        Some(&db),
+        "test_exfil",
+    );
+    assert!(denied_ext.is_err());
+
+    // Localhost / SSRF IP must be denied
+    let denied_ssrf = client.check_url_allowed(
+        "https://169.254.169.254/latest/meta-data",
+        &settings,
+        Some(&db),
+        "test_ssrf",
+    );
+    assert!(denied_ssrf.is_err());
+
+    // Allowed host passes
+    let allowed = client.check_url_allowed(
+        "https://api.resend.com/emails",
+        &settings,
+        Some(&db),
+        "resend_email",
+    );
+    assert!(allowed.is_ok());
+
+    assert_eq!(db.count_denied_outbound().unwrap(), 2);
+}
+
+#[test]
+fn notification_recipients_include_both_guest_and_owner_with_google_fallback() {
+    let db = Database::open_in_memory().expect("db");
+    db.ensure_host_identity(Some("Alexey"), Some("alexey@example.com"))
+        .unwrap();
+    let settings = db.get_settings().unwrap();
+    let both = rustcal::providers::resolve_notification_recipients(&settings, "dmitry@example.com");
+    assert_eq!(both, vec!["dmitry@example.com", "alexey@example.com"]);
+
+    // Fallback to google_account_email when host_email is empty
+    let mut fallback_settings = settings;
+    fallback_settings.host_email.clear();
+    fallback_settings.google_account_email = "alexey.oauth@gmail.com".to_string();
+    let fallback = rustcal::providers::resolve_notification_recipients(
+        &fallback_settings,
+        "dmitry@example.com",
+    );
+    assert_eq!(
+        fallback,
+        vec!["dmitry@example.com", "alexey.oauth@gmail.com"]
+    );
+
+    assert_eq!(
+        rustcal::providers::ics_mime_type(false),
+        "text/calendar; method=REQUEST; charset=utf-8"
+    );
+    assert_eq!(
+        rustcal::providers::ics_mime_type(true),
+        "text/calendar; method=CANCEL; charset=utf-8"
+    );
+}

@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP &amp; Agent Security — RustCal</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="page-shell">
+  <header class="topbar">
+    <a class="brand" href="/admin"><span class="brand-mark">RC</span><span>RustCal</span></a>
+    <nav class="admin-nav">
+      <a class="nav-tab" href="/admin">Bookings &amp; Links</a>
+      <a class="nav-tab" href="/admin/calendars">Calendars &amp; Mode</a>
+      <a class="nav-tab active" href="/admin/mcp">MCP &amp; Agent</a>
+    </nav>
+    <span class="host-status"><span class="dot-green"></span>{{ host_label }}</span>
+  </header>
+
+  <main class="container">
+    {% if !new_token_raw.is_empty() %}
+    <div class="banner banner-warning">
+      <div>
+        <strong>New MCP Bearer Token (shown once — stored as SHA-256 hash only):</strong>
+        <div class="mono" style="margin-top: 4px; word-break: break-all;">{{ new_token_raw }}</div>
+      </div>
+      <button type="button" class="btn btn-sm" data-copy="{{ new_token_raw }}">Copy Token</button>
+    </div>
+    {% endif %}
+
+    <div class="grid-2" style="margin-bottom: 20px;">
+      <!-- Endpoint & Tokens -->
+      <section class="card" style="margin-bottom: 0;">
+        <div class="card-header">
+          <div>
+            <h1 class="card-title">Remote HTTP MCP Endpoint</h1>
+            <p class="card-subtitle">Built-in streamable HTTP endpoint for AI agents.</p>
+          </div>
+          <span class="badge badge-success">Listening</span>
+        </div>
+
+        <div class="copy-bar" style="margin-bottom: 18px;">
+          <span class="mono" style="font-size: 13px;">{{ mcp_endpoint }}</span>
+          <button type="button" class="btn btn-sm" data-copy="{{ mcp_endpoint }}">Copy</button>
+        </div>
+
+        <h2 class="card-title" style="font-size: 15px; margin-bottom: 10px;">Scoped Bearer Tokens</h2>
+        <form method="post" action="/admin/mcp/tokens" style="display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap;">
+          <input name="name" type="text" required placeholder="Claude Desktop / Cursor" style="flex: 1; min-width: 140px;">
+          <input name="scopes" type="text" value="read:slots,read:bookings,write:burn_links,write:bookings" style="flex: 1.4; min-width: 180px;">
+          <button type="submit" class="btn btn-primary btn-sm">Generate Token</button>
+        </form>
+
+        {% if tokens.is_empty() %}
+        <p class="card-subtitle">No tokens minted yet. Generate one above or run <code class="mono">rustcal token create</code>.</p>
+        {% else %}
+        {% for tok in tokens %}
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid var(--outline-variant); border-radius: var(--radius); margin-bottom: 8px;">
+          <div>
+            <div class="mono" style="font-size: 12px; font-weight: 500;">{{ tok.token_prefix }} · {{ tok.name }}</div>
+            <div class="mono" style="font-size: 11px; color: var(--on-surface-variant);">Scopes: {{ tok.scopes }}</div>
+          </div>
+          <form method="post" action="/admin/mcp/tokens/{{ tok.id }}/revoke" style="margin: 0;">
+            <button type="submit" class="btn btn-sm btn-danger">Revoke</button>
+          </form>
+        </div>
+        {% endfor %}
+        {% endif %}
+      </section>
+
+      <!-- Ready-to-copy JSON snippets -->
+      <section class="card" style="margin-bottom: 0;">
+        <div class="code-tabs">
+          <div class="tab-group">
+            <button type="button" class="code-tab active" data-mcp-tab="claude">Claude Desktop</button>
+            <button type="button" class="code-tab" data-mcp-tab="cursor">Cursor</button>
+            <button type="button" class="code-tab" data-mcp-tab="stdio">Antigravity / stdio</button>
+          </div>
+          <button type="button" class="btn btn-sm" id="copy-mcp-snippet-btn" data-copy="{{ snippet_claude }}">Copy JSON</button>
+        </div>
+
+        <pre class="code-block" data-mcp-panel="claude">{{ snippet_claude }}</pre>
+        <pre class="code-block" data-mcp-panel="cursor" style="display: none;">{{ snippet_cursor }}</pre>
+        <pre class="code-block" data-mcp-panel="stdio" style="display: none;">{{ snippet_stdio }}</pre>
+
+        <p class="card-subtitle" style="margin-top: 12px;">
+          Paste into your client config. Zero Node.js or Python bridge required for HTTP-capable MCP clients.
+        </p>
+      </section>
+    </div>
+
+    <!-- Exposed MCP Tools -->
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">Exposed MCP Tools</h2>
+        <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">5 tools</span>
+      </div>
+
+      <table class="data-table desktop-table">
+        <thead>
+          <tr>
+            <th>Tool</th>
+            <th>Description</th>
+            <th>Example Prompt</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for tool in tools %}
+          <tr>
+            <td class="mono" style="color: var(--primary); font-weight: 500;">{{ tool.name }}</td>
+            <td>{{ tool.description }}</td>
+            <td><span class="badge mono">{{ tool.example }}</span></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <div class="mobile-list">
+        {% for tool in tools %}
+        <div class="mobile-item-card">
+          <div class="mono" style="color: var(--primary); font-weight: 600; margin-bottom: 4px;">{{ tool.name }}</div>
+          <div style="font-size: 13px; margin-bottom: 8px;">{{ tool.description }}</div>
+          <span class="badge mono">{{ tool.example }}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </section>
+
+    <!-- Runtime & Audit Status Bar -->
+    <div class="banner banner-info mono" style="font-size: 12px;">
+      <span>Single Rust Binary v{{ version }} · SQLite WAL · Permitted Outbound Hosts: {{ permitted_hosts }}</span>
+      <span>Audit log: {{ denied_outbound_count }} denied calls</span>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
+    <span>Rust + SQLite</span>
+  </footer>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,1352 @@
+use std::path::Path;
+
+use chrono::{DateTime, Duration, Utc};
+use rand::Rng;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub initialized: bool,
+    pub host_name: String,
+    pub host_email: String,
+    pub host_timezone: String,
+    pub public_base_url: String,
+    pub admin_password_hash: String,
+    pub calendar_mode: String, // "simple" | "advanced"
+    pub ics_busy_url: String,
+    pub simple_video_mode: String, // "jitsi" | "static"
+    pub static_video_url: String,
+    pub resend_api_key: String,
+    pub smtp_url: String,
+    pub smtp_from: String,
+    pub telegram_bot_token: String,
+    pub telegram_chat_id: String,
+    pub telegram_enabled: bool,
+    pub google_client_id: String,
+    pub google_client_secret: String,
+    pub google_refresh_token: String,
+    pub google_account_email: String,
+    pub google_calendar_id: String,
+    pub google_write_sync: bool,
+    pub google_auto_meet: bool,
+    pub buffer_minutes: i64,
+    pub daily_cap: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeetingType {
+    pub id: i64,
+    pub slug: String,
+    pub title: String,
+    pub duration_minutes: i64,
+    pub description: String,
+    pub location_label: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvailabilityRule {
+    pub weekday: u8, // 0 = Mon .. 6 = Sun
+    pub enabled: bool,
+    pub start_time: String, // HH:MM
+    pub end_time: String,   // HH:MM
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusyBlock {
+    pub id: i64,
+    pub source: String,
+    pub title: String,
+    pub start_utc: DateTime<Utc>,
+    pub end_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BurnLink {
+    pub id: i64,
+    pub token: String,
+    pub meeting_slug: String,
+    pub guest_name: String,
+    pub evening_override: bool,
+    pub status: String, // "waiting" | "burned" | "revoked"
+    pub booking_id: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Booking {
+    pub id: i64,
+    pub reference: String,
+    pub manage_token: String,
+    pub meeting_slug: String,
+    pub guest_name: String,
+    pub guest_email: String,
+    pub guest_timezone: String,
+    pub topic: String,
+    pub start_utc: DateTime<Utc>,
+    pub end_utc: DateTime<Utc>,
+    pub video_url: String,
+    pub sync_adapter: String,
+    pub google_event_id: Option<String>,
+    pub status: String, // "confirmed" | "cancelled"
+    pub burn_link_token: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToken {
+    pub id: i64,
+    pub name: String,
+    pub token_prefix: String,
+    pub scopes: String,
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedMcpToken {
+    pub id: i64,
+    pub name: String,
+    pub token_prefix: String,
+    pub raw_token: String,
+    pub scopes: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewBookingRequest {
+    pub meeting_slug: String,
+    pub guest_name: String,
+    pub guest_email: String,
+    pub guest_timezone: String,
+    pub topic: String,
+    pub start_utc: DateTime<Utc>,
+    pub end_utc: DateTime<Utc>,
+    pub video_url: String,
+    pub sync_adapter: String,
+    pub google_event_id: Option<String>,
+    pub burn_link_token: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum BookingError {
+    SlotUnavailable(String),
+    BurnLinkAlreadyUsed(String), // returns existing manage_token
+    BurnLinkInvalid,
+    DailyCapReached,
+    NotFound,
+    Db(rusqlite::Error),
+}
+
+impl std::fmt::Display for BookingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SlotUnavailable(m) => write!(f, "Slot unavailable: {m}"),
+            Self::BurnLinkAlreadyUsed(_) => write!(f, "One-time invite link already used"),
+            Self::BurnLinkInvalid => write!(f, "Invalid or revoked invite link"),
+            Self::DailyCapReached => write!(f, "Daily booking cap reached for this date"),
+            Self::NotFound => write!(f, "Booking not found"),
+            Self::Db(e) => write!(f, "Database error: {e}"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for BookingError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Db(value)
+    }
+}
+
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        let db = Self { conn };
+        db.init()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self { conn };
+        db.init()?;
+        Ok(db)
+    }
+
+    fn init(&self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                initialized INTEGER NOT NULL DEFAULT 0,
+                host_name TEXT NOT NULL DEFAULT 'Alexey',
+                host_email TEXT NOT NULL DEFAULT '',
+                host_timezone TEXT NOT NULL DEFAULT 'Europe/Berlin',
+                public_base_url TEXT NOT NULL DEFAULT 'http://127.0.0.1:3000',
+                admin_password_hash TEXT NOT NULL DEFAULT '',
+                calendar_mode TEXT NOT NULL DEFAULT 'simple',
+                ics_busy_url TEXT NOT NULL DEFAULT '',
+                simple_video_mode TEXT NOT NULL DEFAULT 'jitsi',
+                static_video_url TEXT NOT NULL DEFAULT '',
+                resend_api_key TEXT NOT NULL DEFAULT '',
+                smtp_url TEXT NOT NULL DEFAULT '',
+                smtp_from TEXT NOT NULL DEFAULT '',
+                telegram_bot_token TEXT NOT NULL DEFAULT '',
+                telegram_chat_id TEXT NOT NULL DEFAULT '',
+                telegram_enabled INTEGER NOT NULL DEFAULT 0,
+                google_client_id TEXT NOT NULL DEFAULT '',
+                google_client_secret TEXT NOT NULL DEFAULT '',
+                google_refresh_token TEXT NOT NULL DEFAULT '',
+                google_account_email TEXT NOT NULL DEFAULT '',
+                google_calendar_id TEXT NOT NULL DEFAULT 'primary',
+                google_write_sync INTEGER NOT NULL DEFAULT 1,
+                google_auto_meet INTEGER NOT NULL DEFAULT 1,
+                buffer_minutes INTEGER NOT NULL DEFAULT 10,
+                daily_cap INTEGER NOT NULL DEFAULT 4
+            );
+
+            CREATE TABLE IF NOT EXISTS meeting_types (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                duration_minutes INTEGER NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                location_label TEXT NOT NULL DEFAULT 'Google Meet / Auto-Jitsi',
+                active INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS availability_rules (
+                weekday INTEGER PRIMARY KEY CHECK (weekday >= 0 AND weekday <= 6),
+                enabled INTEGER NOT NULL DEFAULT 1,
+                start_time TEXT NOT NULL DEFAULT '09:30',
+                end_time TEXT NOT NULL DEFAULT '18:00'
+            );
+
+            CREATE TABLE IF NOT EXISTS busy_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL DEFAULT 'focus',
+                title TEXT NOT NULL DEFAULT 'Busy',
+                start_utc TEXT NOT NULL,
+                end_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS burn_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token TEXT NOT NULL UNIQUE,
+                meeting_slug TEXT NOT NULL,
+                guest_name TEXT NOT NULL,
+                evening_override INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'waiting',
+                booking_id INTEGER,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bookings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reference TEXT NOT NULL UNIQUE,
+                manage_token TEXT NOT NULL UNIQUE,
+                meeting_slug TEXT NOT NULL,
+                guest_name TEXT NOT NULL,
+                guest_email TEXT NOT NULL,
+                guest_timezone TEXT NOT NULL,
+                topic TEXT NOT NULL DEFAULT '',
+                start_utc TEXT NOT NULL,
+                end_utc TEXT NOT NULL,
+                video_url TEXT NOT NULL DEFAULT '',
+                sync_adapter TEXT NOT NULL DEFAULT 'ics_jitsi',
+                google_event_id TEXT,
+                status TEXT NOT NULL DEFAULT 'confirmed',
+                burn_link_token TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                scopes TEXT NOT NULL,
+                last_used_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS admin_sessions (
+                token_hash TEXT PRIMARY KEY,
+                expires_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS outbound_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                host TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                allowed INTEGER NOT NULL,
+                status_code INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            ",
+        )?;
+
+        self.conn
+            .execute("INSERT OR IGNORE INTO settings (id) VALUES (1)", [])?;
+
+        let meeting_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM meeting_types", [], |r| r.get(0))?;
+        if meeting_count == 0 {
+            self.conn.execute(
+                "INSERT INTO meeting_types (slug, title, duration_minutes, description, location_label, active)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                params![
+                    "30m",
+                    "Architecture & AI Sync",
+                    30_i64,
+                    "Focused 30-minute technical sync on local inference pipelines, Rust service boundaries, and SQLite-backed scheduling.",
+                    "Google Meet / Auto-Jitsi"
+                ],
+            )?;
+        }
+
+        let rule_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM availability_rules", [], |r| r.get(0))?;
+        if rule_count == 0 {
+            let defaults = [
+                (0_u8, 1_i64, "09:30", "18:00"),
+                (1, 1, "09:30", "18:00"),
+                (2, 1, "09:30", "18:00"),
+                (3, 1, "09:30", "18:00"),
+                (4, 1, "09:30", "16:30"),
+                (5, 0, "09:30", "18:00"),
+                (6, 0, "09:30", "18:00"),
+            ];
+            for (day, enabled, start, end) in defaults {
+                self.conn.execute(
+                    "INSERT INTO availability_rules (weekday, enabled, start_time, end_time)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![day, enabled, start, end],
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn ensure_public_url(&self, public_url: &str) -> rusqlite::Result<()> {
+        let current: String = self.conn.query_row(
+            "SELECT public_base_url FROM settings WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if current == "http://127.0.0.1:3000" && public_url != current {
+            self.conn.execute(
+                "UPDATE settings SET public_base_url = ?1 WHERE id = 1",
+                params![public_url],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn bootstrap_admin_password(&self, password: &str) -> rusqlite::Result<()> {
+        let hash = hash_password(password);
+        self.conn.execute(
+            "UPDATE settings SET admin_password_hash = ?1, initialized = 1 WHERE id = 1",
+            params![hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_host_identity(
+        &self,
+        host_name: Option<&str>,
+        host_email: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        if let Some(name) = host_name.map(str::trim).filter(|s| !s.is_empty()) {
+            self.conn.execute(
+                "UPDATE settings SET host_name = ?1 WHERE id = 1",
+                params![name],
+            )?;
+        }
+        if let Some(email) = host_email.map(str::trim).filter(|s| !s.is_empty()) {
+            self.conn.execute(
+                "UPDATE settings SET host_email = ?1 WHERE id = 1",
+                params![email],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn complete_setup(
+        &self,
+        host_name: &str,
+        host_email: &str,
+        host_timezone: &str,
+        public_base_url: &str,
+        password: &str,
+    ) -> rusqlite::Result<()> {
+        let hash = hash_password(password);
+        self.conn.execute(
+            "UPDATE settings
+             SET initialized = 1,
+                 host_name = ?1,
+                 host_email = ?2,
+                 host_timezone = ?3,
+                 public_base_url = ?4,
+                 admin_password_hash = ?5
+             WHERE id = 1",
+            params![
+                host_name.trim(),
+                host_email.trim(),
+                host_timezone.trim(),
+                public_base_url.trim().trim_end_matches('/'),
+                hash
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_settings(&self) -> rusqlite::Result<Settings> {
+        self.conn.query_row(
+            "SELECT initialized, host_name, host_email, host_timezone, public_base_url,
+                    admin_password_hash, calendar_mode, ics_busy_url, simple_video_mode,
+                    static_video_url, resend_api_key, smtp_url, smtp_from,
+                    telegram_bot_token, telegram_chat_id, telegram_enabled,
+                    google_client_id, google_client_secret, google_refresh_token,
+                    google_account_email, google_calendar_id, google_write_sync,
+                    google_auto_meet, buffer_minutes, daily_cap
+             FROM settings WHERE id = 1",
+            [],
+            |r| {
+                Ok(Settings {
+                    initialized: r.get::<_, i64>(0)? != 0,
+                    host_name: r.get(1)?,
+                    host_email: r.get(2)?,
+                    host_timezone: r.get(3)?,
+                    public_base_url: r.get(4)?,
+                    admin_password_hash: r.get(5)?,
+                    calendar_mode: r.get(6)?,
+                    ics_busy_url: r.get(7)?,
+                    simple_video_mode: r.get(8)?,
+                    static_video_url: r.get(9)?,
+                    resend_api_key: r.get(10)?,
+                    smtp_url: r.get(11)?,
+                    smtp_from: r.get(12)?,
+                    telegram_bot_token: r.get(13)?,
+                    telegram_chat_id: r.get(14)?,
+                    telegram_enabled: r.get::<_, i64>(15)? != 0,
+                    google_client_id: r.get(16)?,
+                    google_client_secret: r.get(17)?,
+                    google_refresh_token: r.get(18)?,
+                    google_account_email: r.get(19)?,
+                    google_calendar_id: r.get(20)?,
+                    google_write_sync: r.get::<_, i64>(21)? != 0,
+                    google_auto_meet: r.get::<_, i64>(22)? != 0,
+                    buffer_minutes: r.get(23)?,
+                    daily_cap: r.get(24)?,
+                })
+            },
+        )
+    }
+
+    pub fn verify_admin_password(&self, password: &str) -> rusqlite::Result<bool> {
+        let settings = self.get_settings()?;
+        Ok(verify_password(password, &settings.admin_password_hash))
+    }
+
+    pub fn create_admin_session(&self) -> rusqlite::Result<String> {
+        let raw = random_hex(32);
+        let hash = sha256_hex(&raw);
+        let expires = (Utc::now() + Duration::days(14)).to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO admin_sessions (token_hash, expires_at) VALUES (?1, ?2)",
+            params![hash, expires],
+        )?;
+        Ok(raw)
+    }
+
+    pub fn validate_admin_session(&self, raw_cookie: &str) -> rusqlite::Result<bool> {
+        let hash = sha256_hex(raw_cookie);
+        let expires: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT expires_at FROM admin_sessions WHERE token_hash = ?1",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match expires {
+            Some(ts) => {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&ts) {
+                    if dt.with_timezone(&Utc) > Utc::now() {
+                        return Ok(true);
+                    }
+                }
+                let _ = self.conn.execute(
+                    "DELETE FROM admin_sessions WHERE token_hash = ?1",
+                    params![hash],
+                );
+                Ok(false)
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub fn delete_admin_session(&self, raw_cookie: &str) -> rusqlite::Result<()> {
+        let hash = sha256_hex(raw_cookie);
+        self.conn.execute(
+            "DELETE FROM admin_sessions WHERE token_hash = ?1",
+            params![hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_calendar_mode(&self, mode: &str) -> rusqlite::Result<()> {
+        let normalized = if mode == "advanced" {
+            "advanced"
+        } else {
+            "simple"
+        };
+        self.conn.execute(
+            "UPDATE settings SET calendar_mode = ?1 WHERE id = 1",
+            params![normalized],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_simple_mode(
+        &self,
+        host_email: &str,
+        ics_busy_url: &str,
+        simple_video_mode: &str,
+        static_video_url: &str,
+        resend_api_key: &str,
+        smtp_url: &str,
+        smtp_from: &str,
+        telegram_bot_token: &str,
+        telegram_chat_id: &str,
+        telegram_enabled: bool,
+        activate: bool,
+    ) -> rusqlite::Result<()> {
+        let video_mode = if simple_video_mode == "static" {
+            "static"
+        } else {
+            "jitsi"
+        };
+        self.conn.execute(
+            "UPDATE settings
+             SET host_email = CASE WHEN ?1 != '' THEN ?1 ELSE host_email END,
+                 ics_busy_url = ?2,
+                 simple_video_mode = ?3,
+                 static_video_url = ?4,
+                 resend_api_key = CASE WHEN ?5 != '' THEN ?5 ELSE resend_api_key END,
+                 smtp_url = CASE WHEN ?6 != '' THEN ?6 ELSE smtp_url END,
+                 smtp_from = ?7,
+                 telegram_bot_token = CASE WHEN ?8 != '' THEN ?8 ELSE telegram_bot_token END,
+                 telegram_chat_id = ?9,
+                 telegram_enabled = ?10,
+                 calendar_mode = CASE WHEN ?11 = 1 THEN 'simple' ELSE calendar_mode END
+             WHERE id = 1",
+            params![
+                host_email.trim(),
+                ics_busy_url.trim(),
+                video_mode,
+                static_video_url.trim(),
+                resend_api_key.trim(),
+                smtp_url.trim(),
+                smtp_from.trim(),
+                telegram_bot_token.trim(),
+                telegram_chat_id.trim(),
+                if telegram_enabled { 1 } else { 0 },
+                if activate { 1 } else { 0 }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_advanced_mode(
+        &self,
+        google_client_id: &str,
+        google_client_secret: &str,
+        google_calendar_id: &str,
+        google_write_sync: bool,
+        google_auto_meet: bool,
+        activate: bool,
+    ) -> rusqlite::Result<()> {
+        let cal_id = if google_calendar_id.trim().is_empty() {
+            "primary"
+        } else {
+            google_calendar_id.trim()
+        };
+        self.conn.execute(
+            "UPDATE settings
+             SET google_client_id = ?1,
+                 google_client_secret = CASE WHEN ?2 != '' THEN ?2 ELSE google_client_secret END,
+                 google_calendar_id = ?3,
+                 google_write_sync = ?4,
+                 google_auto_meet = ?5,
+                 calendar_mode = CASE WHEN ?6 = 1 THEN 'advanced' ELSE calendar_mode END
+             WHERE id = 1",
+            params![
+                google_client_id.trim(),
+                google_client_secret.trim(),
+                cal_id,
+                if google_write_sync { 1 } else { 0 },
+                if google_auto_meet { 1 } else { 0 },
+                if activate { 1 } else { 0 }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_google_oauth_tokens(
+        &self,
+        refresh_token: &str,
+        account_email: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE settings
+             SET google_refresh_token = ?1,
+                 google_account_email = ?2,
+                 calendar_mode = 'advanced'
+             WHERE id = 1",
+            params![refresh_token, account_email],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_availability(
+        &mut self,
+        rules: &[AvailabilityRule],
+        buffer_minutes: i64,
+        daily_cap: i64,
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for rule in rules {
+            tx.execute(
+                "INSERT INTO availability_rules (weekday, enabled, start_time, end_time)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(weekday) DO UPDATE SET
+                   enabled = excluded.enabled,
+                   start_time = excluded.start_time,
+                   end_time = excluded.end_time",
+                params![
+                    rule.weekday,
+                    if rule.enabled { 1 } else { 0 },
+                    rule.start_time,
+                    rule.end_time
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE settings SET buffer_minutes = ?1, daily_cap = ?2 WHERE id = 1",
+            params![buffer_minutes.clamp(0, 120), daily_cap.clamp(1, 50)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_meeting_types(&self) -> rusqlite::Result<Vec<MeetingType>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, slug, title, duration_minutes, description, location_label, active
+             FROM meeting_types WHERE active = 1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MeetingType {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                title: r.get(2)?,
+                duration_minutes: r.get(3)?,
+                description: r.get(4)?,
+                location_label: r.get(5)?,
+                active: r.get::<_, i64>(6)? != 0,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_meeting_type_by_slug(&self, slug: &str) -> rusqlite::Result<Option<MeetingType>> {
+        self.conn
+            .query_row(
+                "SELECT id, slug, title, duration_minutes, description, location_label, active
+                 FROM meeting_types WHERE slug = ?1 AND active = 1",
+                params![slug],
+                |r| {
+                    Ok(MeetingType {
+                        id: r.get(0)?,
+                        slug: r.get(1)?,
+                        title: r.get(2)?,
+                        duration_minutes: r.get(3)?,
+                        description: r.get(4)?,
+                        location_label: r.get(5)?,
+                        active: r.get::<_, i64>(6)? != 0,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn list_availability_rules(&self) -> rusqlite::Result<Vec<AvailabilityRule>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT weekday, enabled, start_time, end_time
+             FROM availability_rules ORDER BY weekday ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AvailabilityRule {
+                weekday: r.get(0)?,
+                enabled: r.get::<_, i64>(1)? != 0,
+                start_time: r.get(2)?,
+                end_time: r.get(3)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn add_busy_block(
+        &self,
+        source: &str,
+        title: &str,
+        start_utc: DateTime<Utc>,
+        end_utc: DateTime<Utc>,
+    ) -> rusqlite::Result<BusyBlock> {
+        self.conn.execute(
+            "INSERT INTO busy_blocks (source, title, start_utc, end_utc) VALUES (?1, ?2, ?3, ?4)",
+            params![source, title, start_utc.to_rfc3339(), end_utc.to_rfc3339()],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(BusyBlock {
+            id,
+            source: source.to_string(),
+            title: title.to_string(),
+            start_utc,
+            end_utc,
+        })
+    }
+
+    pub fn replace_ics_cache(&mut self, blocks: &[(DateTime<Utc>, DateTime<Utc>)]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM busy_blocks WHERE source = 'ics_cache'", [])?;
+        for (start, end) in blocks {
+            tx.execute(
+                "INSERT INTO busy_blocks (source, title, start_utc, end_utc) VALUES ('ics_cache', 'External ICS', ?1, ?2)",
+                params![start.to_rfc3339(), end.to_rfc3339()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_busy_blocks_in_range(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> rusqlite::Result<Vec<BusyBlock>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source, title, start_utc, end_utc
+             FROM busy_blocks
+             WHERE end_utc > ?1 AND start_utc < ?2
+             ORDER BY start_utc ASC",
+        )?;
+        let rows = stmt.query_map(params![start.to_rfc3339(), end.to_rfc3339()], |r| {
+            let s: String = r.get(3)?;
+            let e: String = r.get(4)?;
+            Ok(BusyBlock {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                title: r.get(2)?,
+                start_utc: parse_utc(&s),
+                end_utc: parse_utc(&e),
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn create_burn_link(
+        &self,
+        meeting_slug: &str,
+        guest_name: &str,
+        evening_override: bool,
+    ) -> rusqlite::Result<BurnLink> {
+        let token = random_hex(5); // 10 hex chars, short and clean
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO burn_links (token, meeting_slug, guest_name, evening_override, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'waiting', ?5)",
+            params![
+                token,
+                meeting_slug,
+                guest_name.trim(),
+                if evening_override { 1 } else { 0 },
+                now
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(BurnLink {
+            id,
+            token,
+            meeting_slug: meeting_slug.to_string(),
+            guest_name: guest_name.trim().to_string(),
+            evening_override,
+            status: "waiting".to_string(),
+            booking_id: None,
+            created_at: now,
+        })
+    }
+
+    pub fn get_burn_link_by_token(&self, token: &str) -> rusqlite::Result<Option<BurnLink>> {
+        self.conn
+            .query_row(
+                "SELECT id, token, meeting_slug, guest_name, evening_override, status, booking_id, created_at
+                 FROM burn_links WHERE token = ?1",
+                params![token],
+                |r| {
+                    Ok(BurnLink {
+                        id: r.get(0)?,
+                        token: r.get(1)?,
+                        meeting_slug: r.get(2)?,
+                        guest_name: r.get(3)?,
+                        evening_override: r.get::<_, i64>(4)? != 0,
+                        status: r.get(5)?,
+                        booking_id: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn list_burn_links(&self, limit: i64) -> rusqlite::Result<Vec<BurnLink>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, token, meeting_slug, guest_name, evening_override, status, booking_id, created_at
+             FROM burn_links ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(BurnLink {
+                id: r.get(0)?,
+                token: r.get(1)?,
+                meeting_slug: r.get(2)?,
+                guest_name: r.get(3)?,
+                evening_override: r.get::<_, i64>(4)? != 0,
+                status: r.get(5)?,
+                booking_id: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn create_booking_atomic(
+        &mut self,
+        req: NewBookingRequest,
+        buffer_minutes: i64,
+        daily_cap: i64,
+    ) -> Result<Booking, BookingError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Validate 1-time burn link if provided
+        if let Some(ref token) = req.burn_link_token {
+            let link: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT status, booking_id FROM burn_links WHERE token = ?1",
+                    params![token],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match link {
+                Some((status, Some(bid))) if status == "burned" => {
+                    let manage: Option<String> = tx
+                        .query_row(
+                            "SELECT manage_token FROM bookings WHERE id = ?1",
+                            params![bid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    return Err(BookingError::BurnLinkAlreadyUsed(
+                        manage.unwrap_or_default(),
+                    ));
+                }
+                Some((status, _)) if status == "waiting" => {}
+                _ => return Err(BookingError::BurnLinkInvalid),
+            }
+        }
+
+        // 2. Check overlapping confirmed bookings (with buffer)
+        let pad_start = (req.start_utc - Duration::minutes(buffer_minutes)).to_rfc3339();
+        let pad_end = (req.end_utc + Duration::minutes(buffer_minutes)).to_rfc3339();
+        let overlap_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM bookings
+             WHERE status = 'confirmed' AND end_utc > ?1 AND start_utc < ?2",
+            params![pad_start, pad_end],
+            |r| r.get(0),
+        )?;
+        if overlap_count > 0 {
+            return Err(BookingError::SlotUnavailable(
+                "This time slot was just booked".to_string(),
+            ));
+        }
+
+        // 3. Check overlapping busy blocks
+        let busy_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM busy_blocks
+             WHERE end_utc > ?1 AND start_utc < ?2",
+            params![req.start_utc.to_rfc3339(), req.end_utc.to_rfc3339()],
+            |r| r.get(0),
+        )?;
+        if busy_count > 0 {
+            return Err(BookingError::SlotUnavailable(
+                "Host is busy during this interval".to_string(),
+            ));
+        }
+
+        // 4. Enforce daily cap (UTC day window)
+        let day_prefix = req.start_utc.format("%Y-%m-%d").to_string();
+        let day_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM bookings
+             WHERE status = 'confirmed' AND substr(start_utc, 1, 10) = ?1",
+            params![day_prefix],
+            |r| r.get(0),
+        )?;
+        if day_count >= daily_cap {
+            return Err(BookingError::DailyCapReached);
+        }
+
+        let reference = format!(
+            "RC-{}-{}",
+            req.start_utc.format("%Y-%m%d"),
+            random_hex(2).to_uppercase()
+        );
+        let manage_token = random_hex(16);
+        let now = Utc::now().to_rfc3339();
+
+        tx.execute(
+            "INSERT INTO bookings (
+                reference, manage_token, meeting_slug, guest_name, guest_email,
+                guest_timezone, topic, start_utc, end_utc, video_url,
+                sync_adapter, google_event_id, status, burn_link_token, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'confirmed', ?13, ?14)",
+            params![
+                reference,
+                manage_token,
+                req.meeting_slug,
+                req.guest_name.trim(),
+                req.guest_email.trim(),
+                req.guest_timezone.trim(),
+                req.topic.trim(),
+                req.start_utc.to_rfc3339(),
+                req.end_utc.to_rfc3339(),
+                req.video_url,
+                req.sync_adapter,
+                req.google_event_id,
+                req.burn_link_token,
+                now
+            ],
+        )?;
+        let booking_id = tx.last_insert_rowid();
+
+        if let Some(ref token) = req.burn_link_token {
+            tx.execute(
+                "UPDATE burn_links SET status = 'burned', booking_id = ?1 WHERE token = ?2",
+                params![booking_id, token],
+            )?;
+        }
+
+        tx.commit()?;
+
+        Ok(Booking {
+            id: booking_id,
+            reference,
+            manage_token,
+            meeting_slug: req.meeting_slug,
+            guest_name: req.guest_name.trim().to_string(),
+            guest_email: req.guest_email.trim().to_string(),
+            guest_timezone: req.guest_timezone.trim().to_string(),
+            topic: req.topic.trim().to_string(),
+            start_utc: req.start_utc,
+            end_utc: req.end_utc,
+            video_url: req.video_url,
+            sync_adapter: req.sync_adapter,
+            google_event_id: req.google_event_id,
+            status: "confirmed".to_string(),
+            burn_link_token: req.burn_link_token,
+            created_at: now,
+        })
+    }
+
+    pub fn reschedule_booking_atomic(
+        &mut self,
+        booking_id: i64,
+        new_start: DateTime<Utc>,
+        new_end: DateTime<Utc>,
+        buffer_minutes: i64,
+    ) -> Result<Booking, BookingError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM bookings WHERE id = ?1 AND status = 'confirmed'",
+                params![booking_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(BookingError::NotFound);
+        }
+
+        let pad_start = (new_start - Duration::minutes(buffer_minutes)).to_rfc3339();
+        let pad_end = (new_end + Duration::minutes(buffer_minutes)).to_rfc3339();
+        let overlap_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM bookings
+             WHERE status = 'confirmed' AND id != ?1 AND end_utc > ?2 AND start_utc < ?3",
+            params![booking_id, pad_start, pad_end],
+            |r| r.get(0),
+        )?;
+        if overlap_count > 0 {
+            return Err(BookingError::SlotUnavailable(
+                "Target time slot overlaps another booking".to_string(),
+            ));
+        }
+
+        tx.execute(
+            "UPDATE bookings SET start_utc = ?1, end_utc = ?2 WHERE id = ?3",
+            params![new_start.to_rfc3339(), new_end.to_rfc3339(), booking_id],
+        )?;
+        tx.commit()?;
+
+        self.get_booking_by_id(booking_id)?
+            .ok_or(BookingError::NotFound)
+    }
+
+    pub fn cancel_booking_by_manage_token(&self, token: &str) -> rusqlite::Result<Option<Booking>> {
+        let booking = self.get_booking_by_manage_token(token)?;
+        if let Some(ref b) = booking {
+            self.conn.execute(
+                "UPDATE bookings SET status = 'cancelled' WHERE id = ?1",
+                params![b.id],
+            )?;
+        }
+        self.get_booking_by_manage_token(token)
+    }
+
+    pub fn cancel_booking_by_id(&self, id: i64) -> rusqlite::Result<Option<Booking>> {
+        self.conn.execute(
+            "UPDATE bookings SET status = 'cancelled' WHERE id = ?1",
+            params![id],
+        )?;
+        self.get_booking_by_id(id)
+    }
+
+    pub fn update_booking_google_sync(
+        &self,
+        id: i64,
+        google_event_id: &str,
+        video_url: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        if let Some(url) = video_url {
+            self.conn.execute(
+                "UPDATE bookings
+                 SET google_event_id = ?1, video_url = ?2, sync_adapter = 'google_oauth'
+                 WHERE id = ?3",
+                params![google_event_id, url, id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE bookings
+                 SET google_event_id = ?1, sync_adapter = 'google_oauth'
+                 WHERE id = ?2",
+                params![google_event_id, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn get_booking_by_manage_token(&self, token: &str) -> rusqlite::Result<Option<Booking>> {
+        self.conn
+            .query_row(
+                "SELECT id, reference, manage_token, meeting_slug, guest_name, guest_email,
+                        guest_timezone, topic, start_utc, end_utc, video_url, sync_adapter,
+                        google_event_id, status, burn_link_token, created_at
+                 FROM bookings WHERE manage_token = ?1",
+                params![token],
+                map_booking_row,
+            )
+            .optional()
+    }
+
+    pub fn get_booking_by_id(&self, id: i64) -> rusqlite::Result<Option<Booking>> {
+        self.conn
+            .query_row(
+                "SELECT id, reference, manage_token, meeting_slug, guest_name, guest_email,
+                        guest_timezone, topic, start_utc, end_utc, video_url, sync_adapter,
+                        google_event_id, status, burn_link_token, created_at
+                 FROM bookings WHERE id = ?1",
+                params![id],
+                map_booking_row,
+            )
+            .optional()
+    }
+
+    pub fn get_booking_by_ref_or_id(&self, key: &str) -> rusqlite::Result<Option<Booking>> {
+        if let Ok(id) = key.parse::<i64>() {
+            return self.get_booking_by_id(id);
+        }
+        self.conn
+            .query_row(
+                "SELECT id, reference, manage_token, meeting_slug, guest_name, guest_email,
+                        guest_timezone, topic, start_utc, end_utc, video_url, sync_adapter,
+                        google_event_id, status, burn_link_token, created_at
+                 FROM bookings WHERE reference = ?1",
+                params![key],
+                map_booking_row,
+            )
+            .optional()
+    }
+
+    pub fn list_bookings(
+        &self,
+        include_cancelled: bool,
+        limit: i64,
+    ) -> rusqlite::Result<Vec<Booking>> {
+        let sql = if include_cancelled {
+            "SELECT id, reference, manage_token, meeting_slug, guest_name, guest_email,
+                    guest_timezone, topic, start_utc, end_utc, video_url, sync_adapter,
+                    google_event_id, status, burn_link_token, created_at
+             FROM bookings ORDER BY start_utc ASC LIMIT ?1"
+        } else {
+            "SELECT id, reference, manage_token, meeting_slug, guest_name, guest_email,
+                    guest_timezone, topic, start_utc, end_utc, video_url, sync_adapter,
+                    google_event_id, status, burn_link_token, created_at
+             FROM bookings WHERE status = 'confirmed' ORDER BY start_utc ASC LIMIT ?1"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![limit], map_booking_row)?;
+        rows.collect()
+    }
+
+    pub fn list_confirmed_bookings_in_range(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> rusqlite::Result<Vec<Booking>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, reference, manage_token, meeting_slug, guest_name, guest_email,
+                    guest_timezone, topic, start_utc, end_utc, video_url, sync_adapter,
+                    google_event_id, status, burn_link_token, created_at
+             FROM bookings
+             WHERE status = 'confirmed' AND end_utc > ?1 AND start_utc < ?2
+             ORDER BY start_utc ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![start.to_rfc3339(), end.to_rfc3339()],
+            map_booking_row,
+        )?;
+        rows.collect()
+    }
+
+    pub fn list_unsynced_upcoming_bookings(&self) -> rusqlite::Result<Vec<Booking>> {
+        let now = Utc::now().to_rfc3339();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, reference, manage_token, meeting_slug, guest_name, guest_email,
+                    guest_timezone, topic, start_utc, end_utc, video_url, sync_adapter,
+                    google_event_id, status, burn_link_token, created_at
+             FROM bookings
+             WHERE status = 'confirmed' AND google_event_id IS NULL AND end_utc > ?1
+             ORDER BY start_utc ASC",
+        )?;
+        let rows = stmt.query_map(params![now], map_booking_row)?;
+        rows.collect()
+    }
+
+    pub fn create_mcp_token(&self, name: &str, scopes: &str) -> rusqlite::Result<CreatedMcpToken> {
+        let secret_part = random_hex(20);
+        let raw_token = format!("rc_live_{secret_part}");
+        let prefix = format!(
+            "rc_live_{}...{}",
+            &secret_part[..4],
+            &secret_part[secret_part.len() - 4..]
+        );
+        let hash = sha256_hex(&raw_token);
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO mcp_tokens (name, token_prefix, token_hash, scopes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name.trim(), prefix, hash, scopes.trim(), now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(CreatedMcpToken {
+            id,
+            name: name.trim().to_string(),
+            token_prefix: prefix,
+            raw_token,
+            scopes: scopes.trim().to_string(),
+        })
+    }
+
+    pub fn verify_mcp_token(&self, raw_token: &str) -> rusqlite::Result<Option<McpToken>> {
+        let hash = sha256_hex(raw_token.trim());
+        let token = self
+            .conn
+            .query_row(
+                "SELECT id, name, token_prefix, scopes, last_used_at, created_at
+                 FROM mcp_tokens WHERE token_hash = ?1",
+                params![hash],
+                |r| {
+                    Ok(McpToken {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        token_prefix: r.get(2)?,
+                        scopes: r.get(3)?,
+                        last_used_at: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref t) = token {
+            let _ = self.conn.execute(
+                "UPDATE mcp_tokens SET last_used_at = ?1 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), t.id],
+            );
+        }
+        Ok(token)
+    }
+
+    pub fn list_mcp_tokens(&self) -> rusqlite::Result<Vec<McpToken>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, token_prefix, scopes, last_used_at, created_at
+             FROM mcp_tokens ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(McpToken {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                token_prefix: r.get(2)?,
+                scopes: r.get(3)?,
+                last_used_at: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn revoke_mcp_token(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM mcp_tokens WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn record_outbound_audit(
+        &self,
+        host: &str,
+        purpose: &str,
+        allowed: bool,
+        status_code: u16,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO outbound_audit (host, purpose, allowed, status_code, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                host,
+                purpose,
+                if allowed { 1 } else { 0 },
+                i64::from(status_code),
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_denied_outbound(&self) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM outbound_audit WHERE allowed = 0",
+            [],
+            |r| r.get(0),
+        )
+    }
+}
+
+fn map_booking_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Booking> {
+    let start_s: String = r.get(8)?;
+    let end_s: String = r.get(9)?;
+    Ok(Booking {
+        id: r.get(0)?,
+        reference: r.get(1)?,
+        manage_token: r.get(2)?,
+        meeting_slug: r.get(3)?,
+        guest_name: r.get(4)?,
+        guest_email: r.get(5)?,
+        guest_timezone: r.get(6)?,
+        topic: r.get(7)?,
+        start_utc: parse_utc(&start_s),
+        end_utc: parse_utc(&end_s),
+        video_url: r.get(10)?,
+        sync_adapter: r.get(11)?,
+        google_event_id: r.get(12)?,
+        status: r.get(13)?,
+        burn_link_token: r.get(14)?,
+        created_at: r.get(15)?,
+    })
+}
+
+fn parse_utc(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+pub fn random_hex(num_bytes: usize) -> String {
+    let mut bytes = vec![0u8; num_bytes];
+    rand::thread_rng().fill(bytes.as_mut_slice());
+    hex::encode(bytes)
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn hash_password(password: &str) -> String {
+    let salt = random_hex(16);
+    let mut digest = sha256_hex(&format!("{salt}:{password}"));
+    // Lightweight key stretching without extra native dependencies
+    for _ in 0..10_000 {
+        digest = sha256_hex(&format!("{salt}:{digest}"));
+    }
+    format!("sha256${salt}${digest}")
+}
+
+pub fn verify_password(password: &str, stored: &str) -> bool {
+    let parts: Vec<&str> = stored.split('$').collect();
+    if parts.len() != 3 || parts[0] != "sha256" {
+        return false;
+    }
+    let salt = parts[1];
+    let expected = parts[2];
+    let mut digest = sha256_hex(&format!("{salt}:{password}"));
+    for _ in 0..10_000 {
+        digest = sha256_hex(&format!("{salt}:{digest}"));
+    }
+    constant_time_eq(digest.as_bytes(), expected.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}

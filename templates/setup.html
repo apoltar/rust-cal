@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Setup — RustCal</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="page-shell">
+  <header class="topbar">
+    <a class="brand" href="/"><span class="brand-mark">RC</span><span>RustCal</span></a>
+    <span class="slug-pill">First-run setup</span>
+  </header>
+
+  <main class="container container-narrow">
+    {% if !error.is_empty() %}
+    <div class="banner banner-error">{{ error }}</div>
+    {% endif %}
+
+    <section class="card">
+      <h1 class="card-title">Initialize Your Personal RustCal</h1>
+      <p class="card-subtitle" style="margin-bottom: 20px;">
+        Single-binary SQLite scheduler. Once initialized, this setup route locks permanently.
+      </p>
+
+      <form method="post" action="/setup">
+        <div class="field">
+          <label for="host_name">Your Name</label>
+          <input id="host_name" name="host_name" type="text" required value="{{ host_name }}" placeholder="Alexey">
+        </div>
+        <div class="field">
+          <label for="host_email">Your Email (receives .ics invites)</label>
+          <input id="host_email" name="host_email" type="email" required value="{{ host_email }}" placeholder="alexey@example.com">
+        </div>
+        <div class="field">
+          <label for="host_timezone">Host Timezone (IANA)</label>
+          <select id="host_timezone" name="host_timezone">
+            {% for tz in timezones %}
+            <option value="{{ tz.name }}" {% if tz.selected %}selected{% endif %}>{{ tz.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="public_base_url">Public URL</label>
+          <input id="public_base_url" name="public_base_url" type="url" required value="{{ public_base_url }}" placeholder="https://meet.yourdomain.com">
+        </div>
+        <div class="field">
+          <label for="password">Admin Password (min 8 chars)</label>
+          <input id="password" name="password" type="password" required minlength="8" placeholder="Choose a strong password">
+        </div>
+        <button type="submit" class="btn btn-primary btn-full">Complete Setup & Open Admin</button>
+      </form>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
+    <span>Rust + SQLite WAL</span>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin Login — RustCal</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="page-shell">
+  <header class="topbar">
+    <a class="brand" href="/"><span class="brand-mark">RC</span><span>RustCal</span></a>
+    <span class="slug-pill">Owner Admin</span>
+  </header>
+
+  <main class="container container-narrow">
+    {% if !error.is_empty() %}
+    <div class="banner banner-error">{{ error }}</div>
+    {% endif %}
+
+    <section class="card">
+      <h1 class="card-title">Owner Sign In</h1>
+      <p class="card-subtitle" style="margin-bottom: 18px;">
+        Sign in to manage 1-time burn links, hybrid calendar sync, and scoped MCP tokens.
+      </p>
+      <form method="post" action="/admin/login">
+        <div class="field">
+          <label for="password">Admin Password</label>
+          <input id="password" name="password" type="password" required autofocus>
+        </div>
+        <button type="submit" class="btn btn-primary btn-full">Sign In</button>
+      </form>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
+    <span>Rust + SQLite WAL</span>
+  </footer>
+</body>
+</html>
