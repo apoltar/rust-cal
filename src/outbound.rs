@@ -10,6 +10,7 @@ pub const STATIC_ALLOWED_HOSTS: &[&str] = &[
     "api.telegram.org",
     "oauth2.googleapis.com",
     "www.googleapis.com",
+    "gmail.googleapis.com",
 ];
 
 #[derive(Clone)]
@@ -64,6 +65,7 @@ impl OutboundClient {
         {
             hosts.push("oauth2.googleapis.com".to_string());
             hosts.push("www.googleapis.com".to_string());
+            hosts.push("gmail.googleapis.com".to_string());
         }
         let mut ics_candidates: Vec<&str> = Vec::new();
         if !settings.ics_busy_url.is_empty() {

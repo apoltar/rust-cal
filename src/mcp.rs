@@ -445,7 +445,7 @@ fn execute_tool(
                     settings,
                     updated_clone,
                     meeting,
-                    false,
+                    crate::providers::NotificationKind::Rescheduled,
                 ));
             }
 

@@ -84,6 +84,13 @@ pub struct CalendarSource {
     pub cached_count: i64,
     pub last_error: String,
     pub created_at: String,
+    pub oauth_scopes: String,
+}
+
+impl CalendarSource {
+    pub fn has_gmail_send(&self) -> bool {
+        self.oauth_scopes.contains("gmail.send")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -332,7 +339,8 @@ impl Database {
                 is_write_target INTEGER NOT NULL DEFAULT 0,
                 cached_count INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                oauth_scopes TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS meeting_types (
@@ -447,6 +455,7 @@ impl Database {
             "ALTER TABLE settings ADD COLUMN avatar_filename TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE meeting_types ADD COLUMN topic_color TEXT NOT NULL DEFAULT '#F97316'",
             "ALTER TABLE meeting_types ADD COLUMN show_on_directory INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE calendar_sources ADD COLUMN oauth_scopes TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = self.conn.execute(ddl, []);
         }
@@ -1283,7 +1292,8 @@ impl Database {
     pub fn list_calendar_sources(&self) -> rusqlite::Result<Vec<CalendarSource>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, kind, label, account_email, google_calendar_id, google_refresh_token,
-                    ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at
+                    ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at,
+                    oauth_scopes
              FROM calendar_sources
              ORDER BY is_write_target DESC, id ASC",
         )?;
@@ -1295,7 +1305,8 @@ impl Database {
         self.conn
             .query_row(
                 "SELECT id, kind, label, account_email, google_calendar_id, google_refresh_token,
-                        ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at
+                        ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at,
+                        oauth_scopes
                  FROM calendar_sources WHERE id = ?1",
                 params![id],
                 map_calendar_source_row,
@@ -1307,7 +1318,8 @@ impl Database {
         self.conn
             .query_row(
                 "SELECT id, kind, label, account_email, google_calendar_id, google_refresh_token,
-                        ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at
+                        ics_url, check_conflicts, is_write_target, cached_count, last_error, created_at,
+                        oauth_scopes
                  FROM calendar_sources
                  WHERE kind = 'google_oauth' AND google_refresh_token != ''
                  ORDER BY is_write_target DESC, id ASC
@@ -1316,6 +1328,14 @@ impl Database {
                 map_calendar_source_row,
             )
             .optional()
+    }
+
+    pub fn update_calendar_source_scopes(&self, id: i64, scopes: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE calendar_sources SET oauth_scopes = ?1 WHERE id = ?2",
+            params![scopes.trim(), id],
+        )?;
+        Ok(())
     }
 
     pub fn add_or_update_google_source(
@@ -2801,6 +2821,7 @@ fn map_calendar_source_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CalendarSo
         cached_count: r.get(9)?,
         last_error: r.get(10)?,
         created_at: r.get(11)?,
+        oauth_scopes: r.get(12).unwrap_or_default(),
     })
 }
 

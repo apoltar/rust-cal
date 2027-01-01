@@ -1,9 +1,9 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use base64_mini::encode_base64;
+use base64_mini::{encode_base64, encode_base64url_nopad};
 use chrono::{DateTime, Duration, Utc};
-use lettre::message::{Attachment, MultiPart, SinglePart};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde_json::json;
 
@@ -11,6 +11,13 @@ use crate::db::{random_hex, Booking, CalendarSource, MeetingType, Settings};
 use crate::ics::{generate_booking_ics, parse_busy_intervals};
 use crate::slots::parse_tz;
 use crate::AppState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationKind {
+    Booked,
+    Rescheduled,
+    Cancelled,
+}
 
 pub struct ProvisionedMeeting {
     pub video_url: String,
@@ -36,13 +43,18 @@ pub async fn provision_meeting(
         .ok()
         .and_then(|db| db.get_write_target_google_source().ok().flatten());
 
-    let (refresh_token, calendar_id) = match write_target {
-        Some(src) => (src.google_refresh_token, src.google_calendar_id),
+    let (refresh_token, calendar_id, account_email) = match write_target {
+        Some(src) => (
+            src.google_refresh_token,
+            src.google_calendar_id,
+            src.account_email,
+        ),
         None if settings.calendar_mode == "advanced" && !settings.google_refresh_token.is_empty() => (
             settings.google_refresh_token.clone(),
             settings.google_calendar_id.clone(),
+            settings.google_account_email.clone(),
         ),
-        _ => (String::new(), String::new()),
+        _ => (String::new(), String::new(), String::new()),
     };
 
     if settings.google_write_sync
@@ -55,6 +67,7 @@ pub async fn provision_meeting(
             settings,
             &refresh_token,
             &calendar_id,
+            &account_email,
             meeting,
             guest_name,
             guest_email,
@@ -283,8 +296,14 @@ pub async fn refresh_single_calendar_source(
         {
             return Err("Google OAuth credentials are missing.".to_string());
         }
-        let access_token =
-            refresh_google_access_token_for(state, settings, &src.google_refresh_token).await?;
+        let (access_token, granted_scopes) =
+            refresh_google_access_token_with_scopes(state, settings, &src.google_refresh_token)
+                .await?;
+        if !granted_scopes.is_empty() && granted_scopes != src.oauth_scopes {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.update_calendar_source_scopes(src.id, &granted_scopes);
+            }
+        }
         let calendar_id = if src.google_calendar_id.trim().is_empty() {
             "primary"
         } else {
@@ -586,20 +605,36 @@ pub async fn verify_and_test_telegram(state: &AppState) -> Result<String, String
     Ok(chat_id)
 }
 
+/// Resolves the effective owner email (`host_email` -> write-target calendar email -> legacy `google_account_email`).
+pub fn effective_owner_email(settings: &Settings, write_target_email: Option<&str>) -> String {
+    if !settings.host_email.trim().is_empty() {
+        settings.host_email.trim().to_string()
+    } else if let Some(wt) = write_target_email.map(str::trim).filter(|s| !s.is_empty()) {
+        wt.to_string()
+    } else {
+        settings.google_account_email.trim().to_string()
+    }
+}
+
 /// Resolves recipient emails (guest + effective owner email, falling back to connected Google account email).
 pub fn resolve_notification_recipients(settings: &Settings, guest_email: &str) -> Vec<String> {
+    resolve_notification_recipients_with_write_target(settings, None, guest_email)
+}
+
+/// Resolves recipient emails including multi-calendar write-target Google account email as owner fallback.
+pub fn resolve_notification_recipients_with_write_target(
+    settings: &Settings,
+    write_target_email: Option<&str>,
+    guest_email: &str,
+) -> Vec<String> {
     let mut recipients = Vec::new();
     let guest = guest_email.trim();
     if !guest.is_empty() {
         recipients.push(guest.to_string());
     }
-    let owner = if !settings.host_email.trim().is_empty() {
-        settings.host_email.trim()
-    } else {
-        settings.google_account_email.trim()
-    };
+    let owner = effective_owner_email(settings, write_target_email);
     if !owner.is_empty() && !owner.eq_ignore_ascii_case(guest) {
-        recipients.push(owner.to_string());
+        recipients.push(owner);
     }
     recipients
 }
@@ -612,32 +647,177 @@ pub fn ics_mime_type(cancelled: bool) -> &'static str {
     }
 }
 
-/// Sends `.ics` email notifications to both guest and owner (Resend API / SMTP),
-/// updates/cancels Google Calendar events in Advanced Mode (`sendUpdates=all`),
+/// Builds a standards-compliant RFC 5322 email message with optional `Reply-To` and `.ics` attachment.
+pub fn build_rfc5322_notification_email(
+    from_addr: &str,
+    to_addr: &str,
+    reply_to_addr: Option<&str>,
+    subject: &str,
+    text_body: &str,
+    ics_opt: Option<(&str, &str)>,
+) -> Result<Message, String> {
+    let from: Mailbox = from_addr
+        .parse()
+        .map_err(|e| format!("invalid from address: {e}"))?;
+    let to: Mailbox = to_addr
+        .parse()
+        .map_err(|e| format!("invalid recipient address: {e}"))?;
+
+    let mut builder = Message::builder().from(from).to(to).subject(subject);
+    if let Some(rt) = reply_to_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mb) = rt.parse::<Mailbox>() {
+            builder = builder.reply_to(mb);
+        }
+    }
+
+    if let Some((ics_content, ics_ct)) = ics_opt {
+        let attachment = Attachment::new("invite.ics".to_string()).body(
+            ics_content.to_string(),
+            ics_ct.parse().expect("valid content type"),
+        );
+        builder
+            .multipart(
+                MultiPart::mixed()
+                    .singlepart(SinglePart::plain(text_body.to_string()))
+                    .singlepart(attachment),
+            )
+            .map_err(|e| e.to_string())
+    } else {
+        builder
+            .singlepart(SinglePart::plain(text_body.to_string()))
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn format_gmail_from_header(host_name: &str, sender_email: &str) -> String {
+    let clean_email = sender_email.trim();
+    let clean_name: String = host_name
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '"' | '<' | '>' | '\r' | '\n'))
+        .collect();
+    if clean_name.is_empty() {
+        clean_email.to_string()
+    } else {
+        format!("\"{clean_name} via RustCal\" <{clean_email}>")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_gmail_api_email(
+    state: &AppState,
+    settings: &Settings,
+    source_id: Option<i64>,
+    refresh_token: &str,
+    sender_email: &str,
+    to_addr: &str,
+    reply_to_addr: Option<&str>,
+    subject: &str,
+    text_body: &str,
+    ics_opt: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let (access_token, granted_scopes) =
+        refresh_google_access_token_with_scopes(state, settings, refresh_token).await?;
+    if let Some(sid) = source_id {
+        if !granted_scopes.is_empty() {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.update_calendar_source_scopes(sid, &granted_scopes);
+            }
+        }
+    }
+    if !granted_scopes.is_empty() && !granted_scopes.contains("gmail.send") {
+        return Err(
+            "Google account needs Gmail Send permission — click Enable Owner Gmail Alerts (Reconnect Google) in Calendars & Mode."
+                .to_string(),
+        );
+    }
+
+    let from_header = if !sender_email.trim().is_empty() {
+        format_gmail_from_header(&settings.host_name, sender_email)
+    } else {
+        format_gmail_from_header(&settings.host_name, to_addr)
+    };
+    let msg = build_rfc5322_notification_email(
+        &from_header,
+        to_addr,
+        reply_to_addr,
+        subject,
+        text_body,
+        ics_opt,
+    )?;
+    let raw_b64url = encode_base64url_nopad(&msg.formatted());
+    let payload = json!({ "raw": raw_b64url });
+
+    let (status, body, host) = state
+        .outbound
+        .post_json(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            settings,
+            Some(&access_token),
+            &payload,
+            "gmail_send_notification",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(db) = state.db.lock() {
+        let _ = db.record_outbound_audit(&host, "gmail_send_notification", true, status);
+    }
+    if !(200..300).contains(&status) {
+        if status == 403 && (body.contains("accessNotConfigured") || body.contains("SERVICE_DISABLED")) {
+            return Err(
+                "Gmail API is not enabled in your Google Cloud project yet — enable Gmail API in Google Cloud Console and try again."
+                    .to_string(),
+            );
+        }
+        if status == 403
+            && (body.contains("insufficientPermissions")
+                || body.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT"))
+        {
+            return Err(
+                "Google account needs Gmail Send permission — click Enable Owner Gmail Alerts (Reconnect Google) in Calendars & Mode."
+                    .to_string(),
+            );
+        }
+        return Err(format!("Gmail API send failed ({status}): {body}"));
+    }
+    Ok(())
+}
+
+/// Sends `.ics` email notifications to both guest and owner (Resend API / SMTP / Gmail OAuth),
+/// updates/cancels Google Calendar events (`sendUpdates=all`),
 /// and dispatches optional Telegram Bot ping to the owner.
 pub async fn dispatch_notifications(
     state: AppState,
     settings: Settings,
     booking: Booking,
     meeting: MeetingType,
-    cancelled: bool,
+    kind: NotificationKind,
 ) {
+    let cancelled = kind == NotificationKind::Cancelled;
+
     // 0. Sync reschedule/cancel to Google Calendar write target when connected
     let write_target = state
         .db
         .lock()
         .ok()
         .and_then(|db| db.get_write_target_google_source().ok().flatten());
-    let (wt_token, wt_cal_id) = match write_target {
-        Some(src) => (src.google_refresh_token, src.google_calendar_id),
+    let (wt_id, wt_token, wt_cal_id, wt_email) = match write_target {
+        Some(src) => (
+            Some(src.id),
+            src.google_refresh_token,
+            src.google_calendar_id,
+            src.account_email,
+        ),
         None if settings.calendar_mode == "advanced" && !settings.google_refresh_token.is_empty() => (
+            None,
             settings.google_refresh_token.clone(),
             settings.google_calendar_id.clone(),
+            settings.google_account_email.clone(),
         ),
-        _ => (String::new(), String::new()),
+        _ => (None, String::new(), String::new(), String::new()),
     };
 
-    if settings.google_write_sync && !wt_token.is_empty() {
+    if kind != NotificationKind::Booked && settings.google_write_sync && !wt_token.is_empty() {
         if let Some(ref event_id) = booking.google_event_id {
             let _ = update_or_cancel_google_event_for(
                 &state,
@@ -655,10 +835,17 @@ pub async fn dispatch_notifications(
 
     let ics_content = generate_booking_ics(&booking, &meeting, &settings, cancelled);
     let ics_ct = ics_mime_type(cancelled);
-    let subject = if cancelled {
-        format!("Cancelled: {} ({})", meeting.title, booking.reference)
-    } else {
-        format!("Confirmed: {} with {}", meeting.title, settings.host_name)
+    let subject = match kind {
+        NotificationKind::Booked => {
+            format!("New Booking: {} with {}", meeting.title, booking.guest_name)
+        }
+        NotificationKind::Rescheduled => {
+            format!("Rescheduled: {} with {}", meeting.title, booking.guest_name)
+        }
+        NotificationKind::Cancelled => format!(
+            "Cancelled: {} with {} ({})",
+            meeting.title, booking.guest_name, booking.reference
+        ),
     };
 
     let host_tz = parse_tz(&settings.host_timezone);
@@ -693,24 +880,34 @@ pub async fn dispatch_notifications(
         format!("Guest time: {guest_time_str}\nHost time:  {host_time_str}")
     };
 
+    let intro = match kind {
+        NotificationKind::Booked => "A new meeting has been scheduled.",
+        NotificationKind::Rescheduled => "This meeting has been rescheduled.",
+        NotificationKind::Cancelled => "This meeting has been cancelled.",
+    };
+    let notes_line = if booking.topic.trim().is_empty() {
+        String::new()
+    } else {
+        format!("Agenda / Notes: {}\n", booking.topic.trim())
+    };
+
     let text_body = format!(
-        "{}\n\nSession: {} ({} min)\n{}\nHost: {}\nGuest: {} <{}>\nJoin: {}\nManage / Reschedule / Cancel: {}\n",
-        if cancelled {
-            "This meeting has been cancelled."
-        } else {
-            "Your meeting is confirmed."
-        },
+        "{intro}\n\nSession: {} ({} min)\n{}\nHost: {}\nGuest: {} <{}>\n{}Join: {}\nManage / Reschedule / Cancel: {}\n",
         meeting.title,
         meeting.duration_minutes,
         time_block,
         settings.host_name,
         booking.guest_name,
         booking.guest_email,
+        notes_line,
         booking.video_url,
         manage_url
     );
 
-    let recipients = resolve_notification_recipients(&settings, &booking.guest_email);
+    let wt_email_opt = (!wt_email.trim().is_empty()).then_some(wt_email.as_str());
+    let owner_email = effective_owner_email(&settings, wt_email_opt);
+    let recipients =
+        resolve_notification_recipients_with_write_target(&settings, wt_email_opt, &booking.guest_email);
 
     // 1. Resend HTTP API (sends to both invitee and owner)
     if !settings.resend_api_key.is_empty() && !recipients.is_empty() {
@@ -722,6 +919,7 @@ pub async fn dispatch_notifications(
         let payload = json!({
             "from": from,
             "to": recipients,
+            "reply_to": booking.guest_email,
             "subject": subject,
             "text": text_body,
             "attachments": [{
@@ -748,15 +946,64 @@ pub async fn dispatch_notifications(
     } else if !settings.smtp_url.is_empty() {
         // 2. Standard SMTP (e.g. Gmail App Password / Fastmail) — sends to both invitee and owner
         for addr in &recipients {
+            let reply_to = if addr.eq_ignore_ascii_case(&owner_email) {
+                Some(booking.guest_email.as_str())
+            } else {
+                None
+            };
             let _ = send_smtp_invite(
                 &settings,
+                wt_email_opt,
                 addr,
+                reply_to,
                 &subject,
                 &text_body,
-                &ics_content,
-                ics_ct,
+                Some((&ics_content, ics_ct)),
             )
             .await;
+        }
+    } else if !wt_token.is_empty()
+        && !settings.google_client_id.is_empty()
+        && !settings.google_client_secret.is_empty()
+    {
+        // 2b. Native Gmail API delivery using the connected Google OAuth account.
+        // Google Calendar `sendUpdates=all` emails external guests (and external owner emails),
+        // but silently skips emailing the calendar organizer themselves.
+        let google_emailed_guest = settings.google_write_sync && booking.google_event_id.is_some();
+        let gmail_targets: Vec<String> = if google_emailed_guest {
+            if !owner_email.is_empty()
+                && (wt_email.trim().is_empty() || owner_email.eq_ignore_ascii_case(&wt_email))
+            {
+                vec![owner_email.clone()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            recipients.clone()
+        };
+
+        for addr in gmail_targets {
+            let reply_to = if addr.eq_ignore_ascii_case(&owner_email) {
+                Some(booking.guest_email.as_str())
+            } else {
+                None
+            };
+            if let Err(err) = send_gmail_api_email(
+                &state,
+                &settings,
+                wt_id,
+                &wt_token,
+                &wt_email,
+                &addr,
+                reply_to,
+                &subject,
+                &text_body,
+                Some((&ics_content, ics_ct)),
+            )
+            .await
+            {
+                eprintln!("[rustcal] gmail notification warning: {err}");
+            }
         }
     }
 
@@ -769,17 +1016,24 @@ pub async fn dispatch_notifications(
             "https://api.telegram.org/bot{}/sendMessage",
             settings.telegram_bot_token
         );
+        let tg_tag = match kind {
+            NotificationKind::Booked => "[New Booking]",
+            NotificationKind::Rescheduled => "[Rescheduled]",
+            NotificationKind::Cancelled => "[Cancelled]",
+        };
+        let tg_notes = if booking.topic.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\nNotes: {}", booking.topic.trim())
+        };
         let msg = format!(
-            "{} {}\nGuest: {} ({})\nWhen: {}\nLink: {}",
-            if cancelled {
-                "[Cancelled]"
-            } else {
-                "[New Booking]"
-            },
+            "{} {}\nGuest: {} ({})\nWhen: {}{}\nLink: {}",
+            tg_tag,
             meeting.title,
             booking.guest_name,
             booking.guest_email,
             host_time_str,
+            tg_notes,
             booking.video_url
         );
         let payload = json!({
@@ -798,37 +1052,139 @@ pub async fn dispatch_notifications(
     }
 }
 
-async fn send_smtp_invite(
-    settings: &Settings,
-    to_addr: &str,
-    subject: &str,
-    text_body: &str,
-    ics_content: &str,
-    ics_ct: &str,
-) -> Result<(), String> {
-    let from_str = if settings.smtp_from.is_empty() {
-        &settings.host_email
-    } else {
-        &settings.smtp_from
+/// Sends a live test email to the owner using whichever channel is active (Resend -> SMTP -> Gmail OAuth).
+pub async fn send_test_owner_email(state: &AppState) -> Result<String, String> {
+    let (settings, write_target) = {
+        let db = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
+        let settings = db.get_settings().map_err(|e| e.to_string())?;
+        let wt = db
+            .get_write_target_google_source()
+            .map_err(|e| e.to_string())?;
+        (settings, wt)
     };
-    let from = from_str.parse().map_err(|e| format!("invalid from: {e}"))?;
-    let to = to_addr.parse().map_err(|e| format!("invalid to: {e}"))?;
 
-    let attachment = Attachment::new("invite.ics".to_string()).body(
-        ics_content.to_string(),
-        ics_ct.parse().expect("valid content type"),
+    let wt_email = write_target
+        .as_ref()
+        .map(|s| s.account_email.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let owner_email = effective_owner_email(&settings, wt_email);
+    if owner_email.is_empty() {
+        return Err("Enter an Owner Email first (or connect a Google account).".to_string());
+    }
+
+    let subject = format!(
+        "[RustCal] Test booking alert for {}",
+        settings.public_base_url.trim_end_matches('/')
+    );
+    let body = format!(
+        "Owner email alerts are working for {}.\n\nWhenever a guest books, reschedules, or cancels a meeting, RustCal will email this inbox immediately.\n",
+        settings.public_base_url.trim_end_matches('/')
     );
 
-    let email = Message::builder()
-        .from(from)
-        .to(to)
-        .subject(subject)
-        .multipart(
-            MultiPart::mixed()
-                .singlepart(SinglePart::plain(text_body.to_string()))
-                .singlepart(attachment),
+    if !settings.resend_api_key.is_empty() {
+        let from = if settings.smtp_from.is_empty() {
+            "RustCal <onboarding@resend.dev>".to_string()
+        } else {
+            settings.smtp_from.clone()
+        };
+        let payload = json!({
+            "from": from,
+            "to": [owner_email],
+            "subject": subject,
+            "text": body
+        });
+        let (status, resp_body, host) = state
+            .outbound
+            .post_json(
+                "https://api.resend.com/emails",
+                &settings,
+                Some(&settings.resend_api_key),
+                &payload,
+                "resend_test_email",
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_outbound_audit(&host, "resend_test_email", true, status);
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("Resend test failed ({status}): {resp_body}"));
+        }
+        return Ok(format!("Test email sent to {owner_email} via Resend."));
+    }
+
+    if !settings.smtp_url.is_empty() {
+        send_smtp_invite(
+            &settings,
+            wt_email,
+            &owner_email,
+            None,
+            &subject,
+            &body,
+            None,
         )
-        .map_err(|e| e.to_string())?;
+        .await?;
+        return Ok(format!("Test email sent to {owner_email} via SMTP."));
+    }
+
+    let (wt_id, wt_token, sender_email) = match write_target {
+        Some(src) => (Some(src.id), src.google_refresh_token, src.account_email),
+        None if !settings.google_refresh_token.is_empty() => (
+            None,
+            settings.google_refresh_token.clone(),
+            settings.google_account_email.clone(),
+        ),
+        _ => (None, String::new(), String::new()),
+    };
+    if !wt_token.is_empty()
+        && !settings.google_client_id.is_empty()
+        && !settings.google_client_secret.is_empty()
+    {
+        send_gmail_api_email(
+            state,
+            &settings,
+            wt_id,
+            &wt_token,
+            &sender_email,
+            &owner_email,
+            None,
+            &subject,
+            &body,
+            None,
+        )
+        .await?;
+        return Ok(format!("Test email sent to {owner_email} via Gmail OAuth."));
+    }
+
+    Err(
+        "No email sender configured yet. Connect Google with Gmail Send permission, or add a Resend API Key / SMTP URL."
+            .to_string(),
+    )
+}
+
+async fn send_smtp_invite(
+    settings: &Settings,
+    write_target_email: Option<&str>,
+    to_addr: &str,
+    reply_to_addr: Option<&str>,
+    subject: &str,
+    text_body: &str,
+    ics_opt: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let fallback_from = effective_owner_email(settings, write_target_email);
+    let from_str = if settings.smtp_from.trim().is_empty() {
+        fallback_from.as_str()
+    } else {
+        settings.smtp_from.trim()
+    };
+    let email = build_rfc5322_notification_email(
+        from_str,
+        to_addr,
+        reply_to_addr,
+        subject,
+        text_body,
+        ics_opt,
+    )?;
 
     let mailer: AsyncSmtpTransport<Tokio1Executor> =
         AsyncSmtpTransport::<Tokio1Executor>::from_url(&settings.smtp_url)
@@ -843,7 +1199,7 @@ pub fn google_oauth_authorize_url(settings: &Settings, state_nonce: &str) -> Str
         "{}/admin/google/callback",
         settings.public_base_url.trim_end_matches('/')
     );
-    let scopes = "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email";
+    let scopes = "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email";
     format!(
         "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt={}&state={}",
         urlencoding::encode(&settings.google_client_id),
@@ -858,7 +1214,7 @@ pub async fn exchange_google_code(
     state: &AppState,
     settings: &Settings,
     code: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let redirect = format!(
         "{}/admin/google/callback",
         settings.public_base_url.trim_end_matches('/')
@@ -896,6 +1252,11 @@ pub async fn exchange_google_code(
         .get("access_token")
         .and_then(|x| x.as_str())
         .unwrap_or("");
+    let granted_scopes = v
+        .get("scope")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
 
     let mut email = settings.host_email.clone();
     if !access_token.is_empty() {
@@ -923,7 +1284,7 @@ pub async fn exchange_google_code(
     if refresh_token.is_empty() {
         return Err("Google did not return a refresh_token; re-consent required".to_string());
     }
-    Ok((refresh_token, email))
+    Ok((refresh_token, email, granted_scopes))
 }
 
 async fn refresh_google_access_token(
@@ -938,6 +1299,16 @@ async fn refresh_google_access_token_for(
     settings: &Settings,
     refresh_token: &str,
 ) -> Result<String, String> {
+    refresh_google_access_token_with_scopes(state, settings, refresh_token)
+        .await
+        .map(|(token, _)| token)
+}
+
+async fn refresh_google_access_token_with_scopes(
+    state: &AppState,
+    settings: &Settings,
+    refresh_token: &str,
+) -> Result<(String, String), String> {
     let form = [
         ("client_id", settings.google_client_id.as_str()),
         ("client_secret", settings.google_client_secret.as_str()),
@@ -961,10 +1332,17 @@ async fn refresh_google_access_token_for(
         return Err(format!("Google token refresh failed ({status})"));
     }
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    v.get("access_token")
+    let token = v
+        .get("access_token")
         .and_then(|x| x.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| "missing access_token".to_string())
+        .ok_or_else(|| "missing access_token".to_string())?;
+    let scopes = v
+        .get("scope")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok((token, scopes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -973,6 +1351,7 @@ async fn create_google_event_for(
     settings: &Settings,
     refresh_token: &str,
     google_calendar_id: &str,
+    account_email: &str,
     meeting: &MeetingType,
     guest_name: &str,
     guest_email: &str,
@@ -997,12 +1376,28 @@ async fn create_google_event_for(
         )
     };
 
+    let mut attendees = vec![json!({ "email": guest_email, "displayName": guest_name })];
+    let owner_email = effective_owner_email(
+        settings,
+        (!account_email.trim().is_empty()).then_some(account_email),
+    );
+    if !owner_email.is_empty()
+        && !owner_email.eq_ignore_ascii_case(guest_email)
+        && !owner_email.eq_ignore_ascii_case(account_email.trim())
+    {
+        attendees.push(json!({
+            "email": owner_email,
+            "displayName": settings.host_name,
+            "responseStatus": "accepted"
+        }));
+    }
+
     let mut payload = json!({
         "summary": format!("{} — {}", meeting.title, guest_name),
         "description": topic,
         "start": { "dateTime": start_utc.to_rfc3339() },
         "end": { "dateTime": end_utc.to_rfc3339() },
-        "attendees": [{ "email": guest_email, "displayName": guest_name }],
+        "attendees": attendees,
     });
 
     if settings.google_auto_meet {
@@ -1116,11 +1511,16 @@ pub async fn sync_existing_bookings_to_google(state: &AppState) -> Result<usize,
         (settings, write_target, unsynced, meetings)
     };
 
-    let (refresh_token, cal_id) = match write_target {
-        Some(src) => (src.google_refresh_token, src.google_calendar_id),
+    let (refresh_token, cal_id, account_email) = match write_target {
+        Some(src) => (
+            src.google_refresh_token,
+            src.google_calendar_id,
+            src.account_email,
+        ),
         None if !settings.google_refresh_token.is_empty() => (
             settings.google_refresh_token.clone(),
             settings.google_calendar_id.clone(),
+            settings.google_account_email.clone(),
         ),
         _ => return Err("Google Calendar is not connected yet".to_string()),
     };
@@ -1147,6 +1547,7 @@ pub async fn sync_existing_bookings_to_google(state: &AppState) -> Result<usize,
             &settings,
             &refresh_token,
             &cal_id,
+            &account_email,
             &meeting,
             &booking.guest_name,
             &booking.guest_email,
@@ -1194,5 +1595,12 @@ mod base64_mini {
             }
         }
         out
+    }
+
+    pub fn encode_base64url_nopad(input: &[u8]) -> String {
+        encode_base64(input)
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_")
     }
 }

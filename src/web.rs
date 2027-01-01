@@ -28,8 +28,9 @@ use crate::outbound::OutboundClient;
 use crate::providers::{
     dispatch_notifications, ensure_external_busy_fresh, exchange_google_code,
     google_oauth_authorize_url, provision_meeting, refresh_all_calendar_sources,
-    refresh_google_busy_cache, refresh_ics_busy_cache, sync_existing_bookings_to_google,
-    trigger_external_busy_refresh_background, verify_and_test_telegram,
+    refresh_google_busy_cache, refresh_ics_busy_cache, send_test_owner_email,
+    sync_existing_bookings_to_google, trigger_external_busy_refresh_background,
+    verify_and_test_telegram, NotificationKind,
 };
 use crate::slots::{
     build_month_grid, common_timezones, compute_slots_for_date, parse_tz, prev_next_month,
@@ -96,6 +97,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/calendars/video", post(admin_save_video))
         .route("/admin/calendars/notifications", post(admin_save_notifications))
         .route("/admin/calendars/telegram-test", post(admin_test_telegram))
+        .route("/admin/calendars/email-test", post(admin_test_email))
         .route("/admin/calendars/simple", post(admin_save_simple))
         .route("/admin/calendars/advanced", post(admin_save_advanced))
         .route("/admin/calendars/google-refresh", post(admin_refresh_google_busy))
@@ -1442,7 +1444,7 @@ async fn guest_book_submit(
                     settings,
                     booking,
                     meeting,
-                    false,
+                    NotificationKind::Rescheduled,
                 ));
                 Redirect::to(&format!("/b/{manage}")).into_response()
             }
@@ -1512,7 +1514,7 @@ async fn guest_book_submit(
                 settings,
                 booking,
                 meeting,
-                false,
+                NotificationKind::Booked,
             ));
             Redirect::to(&format!("/b/{manage}")).into_response()
         }
@@ -1721,7 +1723,7 @@ async fn booking_cancel_guest(
             settings,
             booking,
             meeting,
-            true,
+            NotificationKind::Cancelled,
         ));
     }
     Redirect::to(&format!("/b/{manage_token}")).into_response()
@@ -2266,7 +2268,7 @@ async fn admin_cancel_booking(
             settings,
             booking,
             meeting,
-            true,
+            NotificationKind::Cancelled,
         ));
     }
     Redirect::to("/admin?flash=Booking+cancelled+and+slot+released.").into_response()
@@ -2387,6 +2389,8 @@ struct AdminCalendarsTemplate {
     delivery_stage_active: bool,
     delivery_stage_summary: String,
     google_invites_active: bool,
+    write_target_has_gmail: bool,
+    needs_gmail_reconnect: bool,
     has_resend_key: bool,
     has_smtp_url: bool,
     email_status_label: String,
@@ -2507,6 +2511,7 @@ async fn admin_calendars_page(
     let mut active_sources_count = 0usize;
     let mut total_busy_events = 0i64;
     let mut write_target_email = String::new();
+    let mut write_target_has_gmail = false;
 
     let sources: Vec<CalendarSourceVm> = raw_sources
         .into_iter()
@@ -2524,6 +2529,7 @@ async fn admin_calendars_page(
             }
             if is_google && src.is_write_target {
                 write_target_email = src.account_email.clone();
+                write_target_has_gmail = src.has_gmail_send();
             }
             let meta_line = if is_google {
                 let acct = if src.account_email.is_empty() {
@@ -2588,10 +2594,10 @@ async fn admin_calendars_page(
         .to_string();
     let callback_url = format!("{base}/admin/google/callback");
     let agent_oauth_prompt = format!(
-        "Help me set up Google Calendar OAuth for my self-hosted RustCal at {base}.\n\
-         1. Enable Google Calendar API in Google Cloud.\n\
+        "Help me set up Google Calendar & Gmail OAuth for my self-hosted RustCal at {base}.\n\
+         1. Enable Google Calendar API and Gmail API in Google Cloud.\n\
          2. Create an OAuth 2.0 Web Client with Authorized Redirect URI: {callback_url}\n\
-         3. Add scopes: calendar.events, calendar.readonly, userinfo.email (and add my email as test user if in Testing mode).\n\
+         3. Add scopes: calendar.events, calendar.readonly, gmail.send, userinfo.email (and add my email as test user if in Testing mode).\n\
          4. Give me the Client ID and Client Secret so I can paste them at {base}/admin/calendars?stage=sync-google and connect my Google accounts."
     );
     let agent_telegram_prompt = format!(
@@ -2620,16 +2626,34 @@ async fn admin_calendars_page(
     };
 
     let google_invites_active = has_write_target && settings.google_write_sync;
-    let delivery_stage_active = google_invites_active || email_configured;
-    let delivery_stage_badge = if delivery_stage_active {
+    let owner_is_different_from_wt = !effective_email.trim().is_empty()
+        && effective_email != "not set"
+        && !write_target_email.trim().is_empty()
+        && !effective_email.eq_ignore_ascii_case(&write_target_email);
+    let owner_email_ready = email_configured
+        || (google_invites_active && (write_target_has_gmail || owner_is_different_from_wt));
+    let needs_gmail_reconnect = google_invites_active && !owner_email_ready;
+
+    let delivery_stage_active = owner_email_ready;
+    let delivery_stage_badge = if email_configured {
         "Active".to_string()
+    } else if google_invites_active && write_target_has_gmail {
+        "Google + Gmail".to_string()
+    } else if google_invites_active && owner_is_different_from_wt {
+        "Active".to_string()
+    } else if needs_gmail_reconnect {
+        "Guest only".to_string()
     } else {
         "Download .ics".to_string()
     };
     let delivery_stage_summary = if google_invites_active && email_configured {
         format!("Google Invites + {email_status_label} to guest & {effective_email}")
-    } else if google_invites_active {
+    } else if google_invites_active && write_target_has_gmail {
+        format!("Google Invite to guest + Gmail alert to {effective_email}")
+    } else if google_invites_active && owner_is_different_from_wt {
         format!("Google Invites to guest & {effective_email}")
+    } else if needs_gmail_reconnect {
+        format!("Google emails guest only · Enable Gmail or Resend/SMTP to alert {effective_email}")
     } else if email_configured {
         format!("{email_status_label} invites to guest & {effective_email}")
     } else {
@@ -2703,6 +2727,8 @@ async fn admin_calendars_page(
         delivery_stage_active,
         delivery_stage_summary,
         google_invites_active,
+        write_target_has_gmail,
+        needs_gmail_reconnect,
         has_resend_key: !settings.resend_api_key.is_empty(),
         has_smtp_url: !settings.smtp_url.is_empty(),
         email_status_label,
@@ -3096,6 +3122,48 @@ async fn admin_test_telegram(
     }
 }
 
+async fn admin_test_email(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<NotificationsForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    if let Ok(db) = state.db.lock() {
+        let current = db.get_settings().ok();
+        let smtp_from = if form.smtp_from.trim().is_empty() {
+            current.as_ref().map(|s| s.smtp_from.clone()).unwrap_or_default()
+        } else {
+            form.smtp_from.clone()
+        };
+        let tg_enabled = form.telegram_enabled.is_some()
+            || current.as_ref().map(|s| s.telegram_enabled).unwrap_or(false);
+        let _ = db.update_notification_channels(
+            &form.host_email,
+            &form.resend_api_key,
+            &form.smtp_url,
+            &smtp_from,
+            &form.telegram_bot_token,
+            &form.telegram_chat_id,
+            tg_enabled,
+        );
+    }
+
+    match send_test_owner_email(&state).await {
+        Ok(msg) => Redirect::to(&format!(
+            "/admin/calendars?stage=delivery&flash={}",
+            urlencoding::encode(&msg)
+        ))
+        .into_response(),
+        Err(err) => Redirect::to(&format!(
+            "/admin/calendars?stage=delivery&err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct SimpleModeForm {
     #[serde(default)]
@@ -3229,18 +3297,22 @@ async fn admin_google_callback(
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
     };
     match exchange_google_code(&state, &settings, &code).await {
-        Ok((refresh, email)) => {
+        Ok((refresh, email, granted_scopes)) => {
             let add_res = state
                 .db
                 .lock()
                 .map_err(|_| "DB lock".to_string())
                 .and_then(|db| {
-                    db.add_or_update_google_source(
+                    let src = db.add_or_update_google_source(
                         "",
                         &email,
                         &settings.google_calendar_id,
                         &refresh,
-                    )
+                    )?;
+                    if !granted_scopes.is_empty() {
+                        let _ = db.update_calendar_source_scopes(src.id, &granted_scopes);
+                    }
+                    Ok(src)
                 });
             if let Err(err) = add_res {
                 return Redirect::to(&format!(
@@ -3249,9 +3321,14 @@ async fn admin_google_callback(
                 ))
                 .into_response();
             }
+            let gmail_note = if granted_scopes.contains("gmail.send") {
+                " Owner Gmail alerts enabled."
+            } else {
+                ""
+            };
             let sync_note = match refresh_all_calendar_sources(&state).await {
-                Ok((_, n)) => format!("Connected {email} and synced {n} busy events."),
-                Err(_) => format!("Connected Google Calendar ({email})."),
+                Ok((_, n)) => format!("Connected {email} and synced {n} busy events.{gmail_note}"),
+                Err(_) => format!("Connected Google Calendar ({email}).{gmail_note}"),
             };
             Redirect::to(&format!(
                 "/admin/calendars?flash={}",

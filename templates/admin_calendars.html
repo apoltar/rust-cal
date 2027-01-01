@@ -160,8 +160,13 @@
           <div class="pipeline-actions" style="justify-content: space-between;">
             <span class="pipeline-tg-status{% if telegram_active %} is-on{% endif %}">{{ telegram_status_text }}</span>
             <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              {% if needs_gmail_reconnect %}
+              <a class="btn btn-xs btn-primary" href="/admin/google/connect">Enable Owner Gmail Alerts</a>
+              <button type="button" class="btn btn-xs" data-open-stage="delivery">Configure</button>
+              {% else %}
               <button type="button" class="btn btn-xs" data-open-stage="delivery">Resend / SMTP</button>
               <button type="button" class="btn btn-xs btn-primary" data-open-stage="delivery">Configure</button>
+              {% endif %}
             </div>
           </div>
         </div>
@@ -248,19 +253,37 @@
 
             <!-- Email Column -->
             <div class="drawer-subbox">
-              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
-                <strong style="font-family: var(--font-display); font-size: 14px;">Custom Email Invites (Resend / SMTP)</strong>
+              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; gap: 8px; flex-wrap: wrap;">
+                <strong style="font-family: var(--font-display); font-size: 14px;">Email Invites &amp; Owner Alerts</strong>
                 {% if email_configured %}
                 <span class="badge badge-success">{{ email_status_label }}</span>
+                {% else if google_invites_active && write_target_has_gmail %}
+                <span class="badge badge-success">Google + Gmail Alerts</span>
+                {% else if needs_gmail_reconnect %}
+                <span class="badge badge-warning">Guest Only</span>
                 {% else if google_invites_active %}
                 <span class="badge badge-success">Google Invites On</span>
                 {% else %}
                 <span class="badge">Optional</span>
                 {% endif %}
               </div>
-              {% if google_invites_active %}
+              {% if needs_gmail_reconnect %}
+              <div style="margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: var(--surface-container-low); border: 1px solid var(--outline-variant); font-size: 12px; color: var(--on-surface-variant); display: flex; flex-direction: column; gap: 8px;">
+                <div>
+                  Google Calendar invites email external guests, but silently add events to the owner&rsquo;s calendar without emailing <span class="mono">{{ effective_email }}</span>.
+                  Enable <strong>Gmail API</strong> in Google Cloud and reconnect once — or add Resend / SMTP below.
+                </div>
+                <div>
+                  <a class="btn btn-xs btn-primary" href="/admin/google/connect">Enable Owner Gmail Alerts (Reconnect Google)</a>
+                </div>
+              </div>
+              {% else if google_invites_active && write_target_has_gmail %}
               <p style="margin: 0 0 10px; font-size: 12px; color: var(--on-surface-variant);">
-                Google Calendar already emails invites to both guest and <span class="mono">{{ effective_email }}</span>. Add Resend or SMTP only if you also want custom-domain emails.
+                Google Calendar emails the guest invite, and Gmail OAuth sends an instant booking alert to <span class="mono">{{ effective_email }}</span>. Add Resend or SMTP only if you want custom-domain emails.
+              </p>
+              {% else if google_invites_active %}
+              <p style="margin: 0 0 10px; font-size: 12px; color: var(--on-surface-variant);">
+                Google Calendar emails invites to both guest and <span class="mono">{{ effective_email }}</span>. Add Resend or SMTP only if you also want custom-domain emails.
               </p>
               {% endif %}
               <div class="grid-2" style="gap: 10px;">
@@ -280,6 +303,9 @@
                   <label for="smtp_url">Or SMTP URL {% if has_smtp_url %}(saved){% endif %}</label>
                   <input id="smtp_url" name="smtp_url" type="password" placeholder="smtps://user:pass@smtp.gmail.com">
                 </div>
+              </div>
+              <div style="margin-top: 12px;">
+                <button type="submit" formaction="/admin/calendars/email-test" formnovalidate class="btn btn-sm">Send Test Email to {{ effective_email }}</button>
               </div>
             </div>
           </div>

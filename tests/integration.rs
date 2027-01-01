@@ -1667,3 +1667,67 @@ async fn public_host_directory_appearance_themes_topic_colors_and_drilldown() {
 
     server.abort();
 }
+
+#[test]
+fn owner_email_notifications_multi_calendar_rfc5322_and_gmail_scope() {
+    let db = Database::open_in_memory().expect("in-memory db");
+
+    // 1. Multi-calendar write-target email fallback when host_email & legacy google_account_email are blank
+    let mut settings = db.get_settings().unwrap();
+    settings.host_email = String::new();
+    settings.google_account_email = String::new();
+    settings.google_client_id = "test-client-id.apps.googleusercontent.com".to_string();
+
+    let recips = rustcal::providers::resolve_notification_recipients_with_write_target(
+        &settings,
+        Some("owner@gmail.com"),
+        "guest@company.com",
+    );
+    assert_eq!(recips, vec!["guest@company.com", "owner@gmail.com"]);
+    assert_eq!(
+        rustcal::providers::effective_owner_email(&settings, Some("owner@gmail.com")),
+        "owner@gmail.com"
+    );
+
+    // 2. Google OAuth authorize URL requests gmail.send scope for owner email notifications
+    let auth_url = rustcal::providers::google_oauth_authorize_url(&settings, "nonce-123");
+    assert!(auth_url.contains("gmail.send"));
+    assert!(auth_url.contains("calendar.events"));
+
+    // 3. Outbound allowlist includes gmail.googleapis.com when Google OAuth is configured
+    let allowed = OutboundClient::permitted_hosts(&settings);
+    assert!(allowed.iter().any(|h| h == "gmail.googleapis.com"));
+
+    // 4. RFC 5322 notification email builder supports UTF-8, Reply-To guest, notes, and .ics attachment
+    let msg = rustcal::providers::build_rfc5322_notification_email(
+        "\"Alexey via RustCal\" <owner@gmail.com>",
+        "owner@gmail.com",
+        Some("guest@company.com"),
+        "New Booking: Architecture Sync with Sarah Jenkins",
+        "A new meeting has been scheduled.\nAgenda / Notes: Discuss Q2 roadmap\n",
+        Some((
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n",
+            rustcal::providers::ics_mime_type(false),
+        )),
+    )
+    .expect("valid RFC 5322 email");
+    let raw = String::from_utf8(msg.formatted()).expect("utf8 mime");
+    assert!(raw.contains("To: owner@gmail.com"));
+    assert!(raw.contains("Reply-To: guest@company.com"));
+    assert!(raw.contains("New Booking: Architecture Sync with Sarah Jenkins"));
+    assert!(raw.contains("Discuss Q2 roadmap"));
+    assert!(raw.contains("invite.ics"));
+
+    // 5. CalendarSource stores and exposes granted oauth_scopes (has_gmail_send)
+    let src = db
+        .add_or_update_google_source("Work Gmail", "owner@gmail.com", "primary", "tok-1")
+        .unwrap();
+    assert!(!src.has_gmail_send());
+    db.update_calendar_source_scopes(
+        src.id,
+        "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/gmail.send",
+    )
+    .unwrap();
+    let reloaded = db.get_calendar_source(src.id).unwrap().unwrap();
+    assert!(reloaded.has_gmail_send());
+}
