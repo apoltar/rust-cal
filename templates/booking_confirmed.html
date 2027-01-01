@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% if is_cancelled %}Booking Cancelled{% else %}Meeting Confirmed{% endif %} — RustCal</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/{{ asset_v }}/app.css">
 </head>
 <body class="page-shell">
   <header class="topbar">
@@ -93,6 +93,6 @@
     <span>Self-hosted with RustCal · ~14 KB · 0 trackers</span>
     <span>Rust + SQLite</span>
   </footer>
-  <script src="/static/app.js" defer></script>
+  <script src="/static/{{ asset_v }}/app.js" defer></script>
 </body>
 </html>

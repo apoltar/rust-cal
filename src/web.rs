@@ -1,6 +1,8 @@
+use std::sync::OnceLock;
+
 use askama::Template;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -24,11 +26,23 @@ const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
 const SESSION_COOKIE: &str = "rustcal_session";
 
+fn asset_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let full = crate::db::sha256_hex(&format!("{APP_CSS}::{APP_JS}"));
+            full[..10].to_string()
+        })
+        .as_str()
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/static/app.css", get(serve_css))
         .route("/static/app.js", get(serve_js))
+        .route("/static/:ver/app.css", get(serve_css_versioned))
+        .route("/static/:ver/app.js", get(serve_js_versioned))
         .route("/mcp", post(mcp_http_handler))
         .route("/", get(root_redirect))
         .route("/setup", get(setup_page).post(setup_submit))
@@ -71,14 +85,40 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn serve_css() -> impl IntoResponse {
     (
-        [(CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (CONTENT_TYPE, "text/css; charset=utf-8"),
+            (CACHE_CONTROL, "no-cache"),
+        ],
         APP_CSS,
     )
 }
 
 async fn serve_js() -> impl IntoResponse {
     (
-        [(CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        [
+            (CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "no-cache"),
+        ],
+        APP_JS,
+    )
+}
+
+async fn serve_css_versioned(Path(_ver): Path<String>) -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "text/css; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        APP_CSS,
+    )
+}
+
+async fn serve_js_versioned(Path(_ver): Path<String>) -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
         APP_JS,
     )
 }
@@ -136,6 +176,7 @@ fn build_tz_options(selected: &str) -> Vec<TzOptionVm> {
 #[derive(Template)]
 #[template(path = "setup.html")]
 struct SetupTemplate {
+    asset_v: &'static str,
     error: String,
     host_name: String,
     host_email: String,
@@ -152,6 +193,7 @@ async fn setup_page(State(state): State<AppState>) -> Response {
         return Redirect::to("/admin/login").into_response();
     }
     render_html(SetupTemplate {
+        asset_v: asset_version(),
         error: String::new(),
         host_name: settings.host_name,
         host_email: settings.host_email,
@@ -185,6 +227,7 @@ async fn setup_submit(State(state): State<AppState>, Form(form): Form<SetupForm>
         }
         if form.password.len() < 8 {
             return render_html(SetupTemplate {
+                asset_v: asset_version(),
                 error: "Password must be at least 8 characters.".to_string(),
                 host_name: form.host_name,
                 host_email: form.host_email,
@@ -217,6 +260,7 @@ async fn setup_submit(State(state): State<AppState>, Form(form): Form<SetupForm>
 #[derive(Template)]
 #[template(path = "login.html")]
 struct LoginTemplate {
+    asset_v: &'static str,
     error: String,
 }
 
@@ -235,6 +279,7 @@ async fn login_page(State(state): State<AppState>, headers: HeaderMap) -> Respon
         return Redirect::to("/setup").into_response();
     }
     render_html(LoginTemplate {
+        asset_v: asset_version(),
         error: String::new(),
     })
 }
@@ -263,6 +308,7 @@ async fn login_submit(State(state): State<AppState>, Form(form): Form<LoginForm>
             resp
         }
         None => render_html(LoginTemplate {
+            asset_v: asset_version(),
             error: "Invalid admin password.".to_string(),
         }),
     }
@@ -314,6 +360,7 @@ struct SlotVm {
 #[derive(Template)]
 #[template(path = "guest_booking.html")]
 struct GuestBookingTemplate {
+    asset_v: &'static str,
     meeting_slug: String,
     meeting_title: String,
     duration_minutes: i64,
@@ -555,6 +602,7 @@ async fn guest_booking_page(
         .unwrap_or_default();
 
     render_html(GuestBookingTemplate {
+        asset_v: asset_version(),
         meeting_slug: meeting.slug.clone(),
         meeting_title: meeting.title,
         duration_minutes: meeting.duration_minutes,
@@ -760,6 +808,7 @@ async fn guest_book_submit(
 #[derive(Template)]
 #[template(path = "booking_confirmed.html")]
 struct BookingConfirmedTemplate {
+    asset_v: &'static str,
     meeting_slug: String,
     meeting_title: String,
     duration_minutes: i64,
@@ -825,6 +874,7 @@ async fn booking_confirmed_page(
     let google_cal_url = google_calendar_template_url(&booking, &meeting, &settings);
 
     render_html(BookingConfirmedTemplate {
+        asset_v: asset_version(),
         meeting_slug: meeting.slug,
         meeting_title: meeting.title,
         duration_minutes: meeting.duration_minutes,
@@ -971,6 +1021,7 @@ struct MeetingTypeRowVm {
 #[derive(Template)]
 #[template(path = "admin_bookings.html")]
 struct AdminBookingsTemplate {
+    asset_v: &'static str,
     host_label: String,
     flash: String,
     flash_error: String,
@@ -1075,6 +1126,7 @@ async fn admin_bookings_page(
         .unwrap_or("30m");
 
     render_html(AdminBookingsTemplate {
+        asset_v: asset_version(),
         host_label: format!("{} · {host_domain}", settings.host_name),
         flash: q.flash.unwrap_or_default(),
         flash_error: q.err.unwrap_or_default(),
@@ -1298,6 +1350,7 @@ struct DayRuleVm {
 #[derive(Template)]
 #[template(path = "admin_calendars.html")]
 struct AdminCalendarsTemplate {
+    asset_v: &'static str,
     host_label: String,
     host_email: String,
     effective_email: String,
@@ -1417,6 +1470,7 @@ async fn admin_calendars_page(
     };
 
     render_html(AdminCalendarsTemplate {
+        asset_v: asset_version(),
         host_label: format_host_label(&settings),
         host_email: settings.host_email,
         effective_email,
@@ -1772,6 +1826,7 @@ struct McpToolVm {
 #[derive(Template)]
 #[template(path = "admin_mcp.html")]
 struct AdminMcpTemplate {
+    asset_v: &'static str,
     host_label: String,
     mcp_endpoint: String,
     new_token_raw: String,
@@ -1884,6 +1939,7 @@ async fn admin_mcp_page(
     let permitted_hosts = OutboundClient::permitted_hosts(&settings).join(", ");
 
     render_html(AdminMcpTemplate {
+        asset_v: asset_version(),
         host_label: format_host_label(&settings),
         mcp_endpoint: endpoint,
         new_token_raw: q.new_token.unwrap_or_default(),
@@ -1996,7 +2052,7 @@ async fn mcp_http_handler(
 
 fn render_html<T: Template>(tpl: T) -> Response {
     match tpl.render() {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => ([(CACHE_CONTROL, "no-cache")], Html(html)).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Template render error: {err}"),
