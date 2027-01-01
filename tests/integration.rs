@@ -1609,5 +1609,61 @@ async fn public_host_directory_appearance_themes_topic_colors_and_drilldown() {
     assert_eq!(updated_s.accent_color, "#0F766E");
     assert_eq!(updated_s.avatar_hash, webp_hash);
 
+    // 10. Versioned static assets must enforce exact version match to prevent CDN rolling-deploy cache poisoning
+    let js_prefix = "/static/v3-";
+    let js_start = app_html
+        .find(js_prefix)
+        .and_then(|_| app_html.match_indices("/static/v3-").find_map(|(idx, _)| {
+            let tail = &app_html[idx..];
+            let end = tail.find('"')?;
+            let path = &tail[..end];
+            if path.ends_with("/app.js") {
+                Some(path.to_string())
+            } else {
+                None
+            }
+        }))
+        .expect("versioned /static/v3-.../app.js path in /admin/appearance");
+    let r_js_ok = no_redirect_client
+        .get(format!("{base}{js_start}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_js_ok.status(), 200);
+    assert!(r_js_ok
+        .headers()
+        .get("cache-control")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("immutable"));
+    let js_body = r_js_ok.text().await.unwrap();
+    assert!(js_body.contains("avatar-file-input"));
+    assert!(js_body.contains("compressAvatarImage"));
+
+    let r_js_mismatch = no_redirect_client
+        .get(format!("{base}/static/v3-000000000000/app.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_js_mismatch.status(), 404);
+    let mismatch_cc = r_js_mismatch
+        .headers()
+        .get("cache-control")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(mismatch_cc.contains("no-store"));
+    assert!(!mismatch_cc.contains("immutable"));
+    assert_eq!(
+        r_js_mismatch
+            .headers()
+            .get("cdn-cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+
     server.abort();
 }

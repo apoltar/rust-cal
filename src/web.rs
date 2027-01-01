@@ -5,7 +5,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, SET_COOKIE,
 };
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
@@ -46,7 +46,7 @@ fn asset_version() -> &'static str {
     VERSION
         .get_or_init(|| {
             let full = crate::db::sha256_hex(&format!("{APP_CSS}::{APP_JS}::{FAVICON_SVG}"));
-            format!("v2-{}", &full[..10])
+            format!("v3-{}", &full[..12])
         })
         .as_str()
 }
@@ -152,24 +152,39 @@ async fn serve_js() -> impl IntoResponse {
     )
 }
 
-async fn serve_css_versioned(Path(_ver): Path<String>) -> impl IntoResponse {
-    (
-        [
-            (CONTENT_TYPE, "text/css; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        APP_CSS,
-    )
+fn versioned_static_response(
+    ver: &str,
+    content_type: &'static str,
+    body: &'static str,
+) -> Response {
+    if ver == asset_version() {
+        (
+            [
+                (CONTENT_TYPE, content_type),
+                (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            body,
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            [
+                (CACHE_CONTROL, "private, no-store, no-cache, max-age=0"),
+                (HeaderName::from_static("cdn-cache-control"), "no-store"),
+            ],
+            "Asset version mismatch",
+        )
+            .into_response()
+    }
 }
 
-async fn serve_js_versioned(Path(_ver): Path<String>) -> impl IntoResponse {
-    (
-        [
-            (CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        APP_JS,
-    )
+async fn serve_css_versioned(Path(ver): Path<String>) -> Response {
+    versioned_static_response(&ver, "text/css; charset=utf-8", APP_CSS)
+}
+
+async fn serve_js_versioned(Path(ver): Path<String>) -> Response {
+    versioned_static_response(&ver, "application/javascript; charset=utf-8", APP_JS)
 }
 
 async fn serve_favicon_svg() -> impl IntoResponse {
@@ -182,14 +197,8 @@ async fn serve_favicon_svg() -> impl IntoResponse {
     )
 }
 
-async fn serve_favicon_svg_versioned(Path(_ver): Path<String>) -> impl IntoResponse {
-    (
-        [
-            (CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        FAVICON_SVG,
-    )
+async fn serve_favicon_svg_versioned(Path(ver): Path<String>) -> Response {
+    versioned_static_response(&ver, "image/svg+xml; charset=utf-8", FAVICON_SVG)
 }
 
 async fn serve_favicon_ico() -> impl IntoResponse {

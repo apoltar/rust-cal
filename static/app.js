@@ -666,10 +666,23 @@
     var currentPreviewPage = pvRoot.getAttribute("data-initial-page") || "directory";
     var unsavedBar = document.getElementById("appearance-unsaved-bar");
     var discardBtn = document.getElementById("appearance-discard-btn");
+    var saveAppearanceBtn = unsavedBar
+      ? unsavedBar.querySelector(".unsaved-save-btn")
+      : null;
     var previewSaveBadge = document.getElementById("preview-save-badge");
     var previewStatusDot = document.getElementById("preview-status-dot");
     var appearanceForm = document.getElementById("appearance-form");
     var resetForm = document.getElementById("reset-appearance-form");
+    var pendingImageOps = 0;
+
+    function adjustPendingImageOps(delta) {
+      pendingImageOps = Math.max(0, pendingImageOps + delta);
+      if (saveAppearanceBtn) {
+        saveAppearanceBtn.disabled = pendingImageOps > 0;
+        saveAppearanceBtn.textContent =
+          pendingImageOps > 0 ? "Optimizing..." : "Save Appearance";
+      }
+    }
 
     var currentAvatarUri =
       pvRoot.getAttribute("data-has-avatar") === "1"
@@ -1208,9 +1221,11 @@
           return;
         }
         if (avatarFileStatus) avatarFileStatus.textContent = "Optimizing photo...";
+        adjustPendingImageOps(1);
         compressAvatarImage(
           file,
           function (result) {
+            adjustPendingImageOps(-1);
             var outLabel = formatBytesLabel(result.outBytes);
             var label =
               result.outBytes < file.size * 0.85
@@ -1230,6 +1245,7 @@
             syncPreview();
           },
           function (errMsg) {
+            adjustPendingImageOps(-1);
             if (avatarUploadErr) {
               avatarUploadErr.textContent = errMsg;
               avatarUploadErr.style.display = "block";
@@ -1517,9 +1533,11 @@
           return;
         }
         if (logoFileStatus) logoFileStatus.textContent = "Optimizing logo...";
+        adjustPendingImageOps(1);
         compressLogoImage(
           file,
           function (result) {
+            adjustPendingImageOps(-1);
             var outLabel = formatBytesLabel(result.outBytes);
             var label =
               result.outBytes < file.size * 0.85
@@ -1539,6 +1557,7 @@
             syncPreview();
           },
           function (errMsg) {
+            adjustPendingImageOps(-1);
             if (logoUploadErr) {
               logoUploadErr.textContent = errMsg;
               logoUploadErr.style.display = "block";
