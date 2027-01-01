@@ -1,7 +1,232 @@
 (function () {
   "use strict";
 
-  // 1. Auto-detect guest timezone on first visit when ?tz= is not specified
+  // 1. Zero-flash, 0-ms date switching (client-side month slot map) + prefetched month/week swap
+  var bookingSwapSeq = 0;
+  var bookingAbortCtrl = null;
+  var swapHtmlCache = new Map();
+  var SWAP_CACHE_TTL_MS = 45000;
+  var parsedMonthSlots = null;
+
+  function loadMonthSlotsMap() {
+    var script = document.querySelector("[data-booking-swap] script[data-month-slots]");
+    if (!script) {
+      parsedMonthSlots = null;
+      return;
+    }
+    try {
+      parsedMonthSlots = JSON.parse(script.textContent || "{}");
+    } catch (_) {
+      parsedMonthSlots = null;
+    }
+  }
+
+  function cacheSetHtml(url, html) {
+    if (swapHtmlCache.size >= 16) {
+      var oldest = swapHtmlCache.keys().next().value;
+      if (oldest) swapHtmlCache.delete(oldest);
+    }
+    swapHtmlCache.set(url, { html: html, ts: Date.now() });
+  }
+
+  function cacheGetHtml(url) {
+    var hit = swapHtmlCache.get(url);
+    if (!hit) return null;
+    if (Date.now() - hit.ts > SWAP_CACHE_TTL_MS) {
+      swapHtmlCache.delete(url);
+      return null;
+    }
+    return hit.html;
+  }
+
+  function prefetchBookingUrl(url) {
+    if (!url || !window.fetch || cacheGetHtml(url)) return;
+    fetch(url, { credentials: "same-origin" })
+      .then(function (r) {
+        return r.ok ? r.text() : null;
+      })
+      .then(function (html) {
+        if (html) cacheSetHtml(url, html);
+      })
+      .catch(function () {});
+  }
+
+  function prefetchMonthNeighbors() {
+    var links = document.querySelectorAll("[data-booking-swap] .month-nav a[href]");
+    links.forEach(function (a) {
+      prefetchBookingUrl(a.href);
+    });
+  }
+
+  function applySwappedHtml(curSwap, html, targetUrl, mode, savedFields) {
+    var doc = new DOMParser().parseFromString(html, "text/html");
+    var nextSwap = doc.querySelector("[data-booking-swap]");
+    if (!nextSwap) {
+      window.location.href = targetUrl;
+      return;
+    }
+    curSwap.innerHTML = nextSwap.innerHTML;
+    loadMonthSlotsMap();
+
+    ["guest_name", "guest_email", "topic"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el && savedFields[id]) el.value = savedFields[id];
+    });
+
+    var nextTzCompare = doc.getElementById("tz-compare-text");
+    var curTzCompare = document.getElementById("tz-compare-text");
+    if (nextTzCompare && curTzCompare) {
+      curTzCompare.textContent = nextTzCompare.textContent;
+    }
+
+    var nextTzSelect = doc.getElementById("guest-tz-select");
+    var curTzSelect = document.getElementById("guest-tz-select");
+    if (nextTzSelect && curTzSelect && curTzSelect.value !== nextTzSelect.value) {
+      curTzSelect.value = nextTzSelect.value;
+    }
+
+    if (mode === "push" && window.history && window.history.pushState) {
+      window.history.pushState({ bookingSwap: true }, "", targetUrl);
+    } else if (mode === "replace" && window.history && window.history.replaceState) {
+      window.history.replaceState({ bookingSwap: true }, "", targetUrl);
+    }
+
+    setTimeout(prefetchMonthNeighbors, 40);
+  }
+
+  function switchDateInstantly(navLink) {
+    var dateIso = navLink.getAttribute("data-date-iso");
+    if (!dateIso || !parsedMonthSlots || !parsedMonthSlots[dateIso]) return false;
+    var entry = parsedMonthSlots[dateIso];
+    var slotsContainer = document.querySelector("[data-booking-swap] [data-slots-container]");
+    var slotInput = document.getElementById("selected-slot-input");
+    if (!entry || !entry.slots || !entry.slots.length || !slotsContainer || !slotInput) {
+      return false;
+    }
+
+    // 1. Highlight selected day immediately
+    document
+      .querySelectorAll("[data-booking-swap] a.cal-day.selected, [data-booking-swap] a.week-day.selected")
+      .forEach(function (el) {
+        el.classList.remove("selected");
+        if (el.classList.contains("week-day")) el.classList.add("avail");
+      });
+    navLink.classList.add("selected");
+
+    // 2. Update date headings, slot count, and duration summary
+    document.querySelectorAll("[data-booking-swap] [data-selected-date-label]").forEach(function (el) {
+      el.textContent = entry.date_label;
+    });
+    document.querySelectorAll("[data-booking-swap] [data-slots-count]").forEach(function (el) {
+      el.textContent = entry.slots.length + " slots";
+    });
+    document.querySelectorAll("[data-booking-swap] [data-date-summary]").forEach(function (el) {
+      var dur = el.getAttribute("data-duration") || "";
+      el.textContent = entry.date_label + (dur ? " · " + dur + " min" : "");
+    });
+
+    // 3. Re-render slot buttons synchronously
+    var frag = document.createDocumentFragment();
+    entry.slots.forEach(function (s, idx) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "slot-pill" + (s.ov ? " override" : "") + (idx === 0 ? " selected" : "");
+      btn.setAttribute("data-slot-rfc", s.rfc);
+      btn.setAttribute("data-guest-time", s.g);
+      btn.setAttribute("data-host-time", s.h);
+      btn.textContent = s.g + (s.ov ? " · Evening" : "");
+      frag.appendChild(btn);
+    });
+    slotsContainer.innerHTML = "";
+    slotsContainer.appendChild(frag);
+
+    // 4. Sync hidden selected slot input & timezone comparison text
+    var first = entry.slots[0];
+    slotInput.value = first.rfc;
+    var tzCompare = document.getElementById("tz-compare-text");
+    if (tzCompare) {
+      var hostName = tzCompare.getAttribute("data-host") || "host";
+      tzCompare.textContent = first.g + " your time = " + first.h + " " + hostName + "'s time";
+    }
+
+    if (window.history && window.history.pushState) {
+      window.history.pushState({ bookingSwap: true }, "", navLink.href);
+    }
+    return true;
+  }
+
+  function navigateBookingInPlace(targetUrl, mode) {
+    var curSwap = document.querySelector("[data-booking-swap]");
+    if (!curSwap || !window.fetch || !window.DOMParser) {
+      if (mode === "replace") {
+        window.location.replace(targetUrl);
+      } else {
+        window.location.href = targetUrl;
+      }
+      return;
+    }
+
+    var savedFields = {};
+    ["guest_name", "guest_email", "topic"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el && el.value) savedFields[id] = el.value;
+    });
+
+    var cachedHtml = cacheGetHtml(targetUrl);
+    if (cachedHtml) {
+      bookingSwapSeq++;
+      applySwappedHtml(curSwap, cachedHtml, targetUrl, mode, savedFields);
+      return;
+    }
+
+    if (bookingAbortCtrl) {
+      try {
+        bookingAbortCtrl.abort();
+      } catch (_) {}
+    }
+    bookingAbortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var mySeq = ++bookingSwapSeq;
+
+    fetch(targetUrl, {
+      credentials: "same-origin",
+      signal: bookingAbortCtrl ? bookingAbortCtrl.signal : undefined,
+    })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.text();
+      })
+      .then(function (html) {
+        if (mySeq !== bookingSwapSeq) return;
+        cacheSetHtml(targetUrl, html);
+        applySwappedHtml(curSwap, html, targetUrl, mode, savedFields);
+      })
+      .catch(function (err) {
+        if (err && err.name === "AbortError") return;
+        if (mode === "replace") {
+          window.location.replace(targetUrl);
+        } else {
+          window.location.href = targetUrl;
+        }
+      });
+  }
+
+  if (document.querySelector("[data-booking-swap]")) {
+    loadMonthSlotsMap();
+    setTimeout(prefetchMonthNeighbors, 60);
+  }
+
+  document.addEventListener(
+    "pointerenter",
+    function (e) {
+      var navLink = e.target && e.target.closest
+        ? e.target.closest("[data-booking-swap] .month-nav a[href]")
+        : null;
+      if (navLink) prefetchBookingUrl(navLink.href);
+    },
+    true
+  );
+
+  // Auto-detect guest timezone on first visit when ?tz= is not specified (in-place, no flash)
   var tzSelect = document.getElementById("guest-tz-select");
   if (tzSelect) {
     var params = new URLSearchParams(window.location.search);
@@ -18,40 +243,72 @@
             opt.textContent = detected;
             tzSelect.appendChild(opt);
           }
+          var changed = tzSelect.value !== detected;
           tzSelect.value = detected;
           params.set("tz", detected);
-          window.location.replace(window.location.pathname + "?" + params.toString());
-          return;
+          var nextTzUrl = window.location.pathname + "?" + params.toString();
+          if (changed) {
+            navigateBookingInPlace(nextTzUrl, "replace");
+          } else if (window.history && window.history.replaceState) {
+            window.history.replaceState({ bookingSwap: true }, "", nextTzUrl);
+          }
         }
       } catch (_) {}
     }
-
-    tzSelect.addEventListener("change", function () {
-      var next = new URLSearchParams(window.location.search);
-      next.set("tz", tzSelect.value);
-      window.location.href = window.location.pathname + "?" + next.toString();
-    });
   }
 
-  // 2. Progressive-enhancement slot pill selector
-  var slotInput = document.getElementById("selected-slot-input");
-  var tzCompare = document.getElementById("tz-compare-text");
-  var hostName = tzCompare ? tzCompare.getAttribute("data-host") || "host" : "host";
-  document.querySelectorAll("[data-slot-rfc]").forEach(function (btn) {
-    btn.addEventListener("click", function () {
+  // Delegated timezone change handler (works across all 3 themes even after DOM swaps)
+  document.addEventListener("change", function (e) {
+    var sel = e.target;
+    if (!sel || sel.id !== "guest-tz-select") return;
+    var next = new URLSearchParams(window.location.search);
+    next.set("tz", sel.value);
+    navigateBookingInPlace(window.location.pathname + "?" + next.toString(), "push");
+  });
+
+  // Delegated date / week / month link click handler + slot pill selector (zero page reload)
+  document.addEventListener("click", function (e) {
+    var slotBtn = e.target.closest ? e.target.closest("[data-slot-rfc]") : null;
+    if (slotBtn) {
       document.querySelectorAll("[data-slot-rfc]").forEach(function (b) {
         b.classList.remove("selected");
       });
-      btn.classList.add("selected");
+      slotBtn.classList.add("selected");
+      var slotInput = document.getElementById("selected-slot-input");
       if (slotInput) {
-        slotInput.value = btn.getAttribute("data-slot-rfc") || "";
+        slotInput.value = slotBtn.getAttribute("data-slot-rfc") || "";
       }
+      var tzCompare = document.getElementById("tz-compare-text");
       if (tzCompare) {
-        var g = btn.getAttribute("data-guest-time") || "";
-        var h = btn.getAttribute("data-host-time") || "";
+        var hostName = tzCompare.getAttribute("data-host") || "host";
+        var g = slotBtn.getAttribute("data-guest-time") || "";
+        var h = slotBtn.getAttribute("data-host-time") || "";
         tzCompare.textContent = g + " your time = " + h + " " + hostName + "'s time";
       }
-    });
+      return;
+    }
+
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+      return;
+    }
+    var navLink = e.target.closest
+      ? e.target.closest(
+          "[data-booking-swap] a.cal-day[href], [data-booking-swap] a.week-day[href], [data-booking-swap] .month-nav a[href]"
+        )
+      : null;
+    if (navLink) {
+      e.preventDefault();
+      if (navLink.hasAttribute("data-date-iso") && switchDateInstantly(navLink)) {
+        return;
+      }
+      navigateBookingInPlace(navLink.href, "push");
+    }
+  });
+
+  window.addEventListener("popstate", function () {
+    if (document.querySelector("[data-booking-swap]")) {
+      navigateBookingInPlace(window.location.href, "pop");
+    }
   });
 
   // 3. One-click copy buttons + auto-copy for freshly created personal invite links

@@ -1038,12 +1038,21 @@ fn appearance_v2_secondary_harmony_and_background_patterns() {
     assert_eq!(s_custom.secondary_color, "#EEF2FF");
     assert_eq!(s_custom.bg_pattern, "custom");
     assert_eq!(s_custom.bg_opacity, 25);
-    assert_eq!(s_custom.bg_image_data_uri, valid_bg);
+    assert_eq!(db.get_wallpaper_data_uri().unwrap(), valid_bg);
     let css_custom = rustcal::web::build_guest_theme_css(&s_custom);
     assert!(css_custom.contains("--surface-low:#EEF2FF;"));
-    assert!(css_custom.contains(valid_bg));
+    let expected_url = rustcal::db::wallpaper_asset_url(valid_bg).expect("wallpaper asset url");
+    assert!(css_custom.contains(&expected_url));
+    assert_eq!(
+        rustcal::db::wallpaper_url_from_hash(&s_custom.bg_image_hash).unwrap(),
+        expected_url
+    );
+    let (decoded_mime, decoded_bytes) =
+        rustcal::db::decode_image_data_uri(valid_bg).expect("decode png data uri");
+    assert_eq!(decoded_mime, "image/png");
+    assert_eq!(&decoded_bytes[..4], b"\x89PNG");
 
-    // 3. Multi-megabyte wallpaper (~3 MB raw -> 4M base64 chars) is accepted and rendered in theme CSS
+    // 3. Multi-megabyte wallpaper (~3 MB raw -> 4M base64 chars) is accepted and stays compact in theme CSS
     let large_b64 = format!("data:image/png;base64,{}", "A".repeat(4_000_000));
     db.update_appearance_v2(rustcal::db::AppearanceV2Update {
         layout_theme: "sidebar",
@@ -1067,7 +1076,12 @@ fn appearance_v2_secondary_harmony_and_background_patterns() {
     .expect("3 MB wallpaper should be accepted");
     let s_large = db.get_settings().unwrap();
     let css_large = rustcal::web::build_guest_theme_css(&s_large);
-    assert!(css_large.contains("url(\"data:image/png;base64,AAAA"));
+    assert!(css_large.contains("/static/wallpaper/"));
+    assert!(
+        css_large.len() < 2048,
+        "Theme CSS must reference immutable /static/wallpaper/:hash rather than inlining megabytes of base64 (got {} bytes)",
+        css_large.len()
+    );
 
     // 4. Oversized wallpaper (> 5 MB / > 7.2M base64 chars) and invalid URI are rejected
     let oversized_b64 = format!("data:image/png;base64,{}", "A".repeat(7_300_000));
@@ -1100,5 +1114,6 @@ fn appearance_v2_secondary_harmony_and_background_patterns() {
     assert!(reset.secondary_auto);
     assert_eq!(reset.bg_pattern, "none");
     assert_eq!(reset.bg_opacity, 15);
-    assert!(reset.bg_image_data_uri.is_empty());
+    assert!(reset.bg_image_hash.is_empty());
+    assert!(db.get_wallpaper_data_uri().unwrap().is_empty());
 }

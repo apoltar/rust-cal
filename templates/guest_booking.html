@@ -61,7 +61,8 @@
     <div class="banner banner-error">{{ error }}</div>
     {% endif %}
 
-    <section class="card centered-card">
+    <section class="card centered-card" data-booking-swap>
+      <script type="application/json" data-month-slots>{{ month_slots_json|safe }}</script>
       <!-- Step 1: Compact 7-Day Week Strip -->
       <div class="centered-section">
         <div class="month-header" style="margin-bottom: 12px;">
@@ -75,12 +76,12 @@
         <div class="week-strip">
           {% for cell in week_cells %}
             {% if cell.is_selected %}
-            <a class="week-day selected" href="{{ cell.url }}">
+            <a class="week-day selected" href="{{ cell.url }}" data-date-iso="{{ cell.date_iso }}">
               <span class="week-dow">{{ cell.weekday_label }}</span>
               <span class="week-num mono">{{ cell.day_num }}</span>
             </a>
             {% else if cell.is_available %}
-            <a class="week-day avail" href="{{ cell.url }}">
+            <a class="week-day avail" href="{{ cell.url }}" data-date-iso="{{ cell.date_iso }}">
               <span class="week-dow">{{ cell.weekday_label }}</span>
               <span class="week-num mono">{{ cell.day_num }}</span>
             </a>
@@ -97,14 +98,14 @@
       <!-- Step 2: 4-Column Pill Time Grid -->
       <div class="centered-section">
         <div style="display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px; gap: 8px; flex-wrap: wrap;">
-          <h2 class="card-title" style="margin: 0;">2. Available times for {{ selected_date_label }}</h2>
-          <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ slots_count }} slots · {{ guest_timezone }}</span>
+          <h2 class="card-title" style="margin: 0;">2. Available times for <span data-selected-date-label>{{ selected_date_label }}</span></h2>
+          <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);"><span data-slots-count>{{ slots_count }} slots</span> · {{ guest_timezone }}</span>
         </div>
 
         {% if slots.is_empty() %}
         <div class="banner banner-info" style="margin-bottom: 0;">No open slots on this date. Pick another highlighted day or advance a week.</div>
         {% else %}
-        <div class="slots-grid slots-grid-4" style="margin-bottom: 0;">
+        <div class="slots-grid slots-grid-4" data-slots-container style="margin-bottom: 0;">
           {% for slot in slots %}
           <button
             type="button"
@@ -148,7 +149,7 @@
           {% endif %}
 
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 4px;">
-            <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ selected_date_label }} · {{ duration_minutes }} min</span>
+            <span class="mono" data-date-summary data-duration="{{ duration_minutes }}" style="font-size: 12px; color: var(--on-surface-variant);">{{ selected_date_label }} · {{ duration_minutes }} min</span>
             <button type="submit" class="btn btn-primary">
               {% if is_reschedule %}Confirm New Time{% else %}Confirm Booking{% endif %}
             </button>
@@ -232,7 +233,8 @@
     </aside>
 
     <main class="studio-canvas">
-      <div class="studio-canvas-inner">
+      <div class="studio-canvas-inner" data-booking-swap>
+        <script type="application/json" data-month-slots>{{ month_slots_json|safe }}</script>
         {% if has_burn_link %}
         <div class="banner banner-warning">
           <span>Personal 1-time invite for <strong>{{ burn_guest_name }}</strong> · Link expires after booking{% if evening_override %} · Evening slots unlocked{% endif %}</span>
@@ -273,9 +275,9 @@
                 {% if cell.is_empty %}
                   <div class="cal-day"></div>
                 {% else if cell.is_selected %}
-                  <a class="cal-day avail selected" href="{{ cell.url }}">{{ cell.day_num }}</a>
+                  <a class="cal-day avail selected" href="{{ cell.url }}" data-date-iso="{{ cell.date_iso }}">{{ cell.day_num }}</a>
                 {% else if cell.is_available %}
-                  <a class="cal-day avail" href="{{ cell.url }}">{{ cell.day_num }}</a>
+                  <a class="cal-day avail" href="{{ cell.url }}" data-date-iso="{{ cell.date_iso }}">{{ cell.day_num }}</a>
                 {% else %}
                   <div class="cal-day">{{ cell.day_num }}</div>
                 {% endif %}
@@ -285,14 +287,14 @@
 
           <div class="studio-slots-col">
             <div style="display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px;">
-              <h3 style="margin: 0; font-family: var(--font-display); font-size: 16px;">{{ selected_date_label }}</h3>
-              <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ slots_count }} slots</span>
+              <h3 data-selected-date-label style="margin: 0; font-family: var(--font-display); font-size: 16px;">{{ selected_date_label }}</h3>
+              <span data-slots-count class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ slots_count }} slots</span>
             </div>
 
             {% if slots.is_empty() %}
             <div class="banner banner-info" style="margin-bottom: 0;">No open slots on this date. Pick another highlighted day.</div>
             {% else %}
-            <div class="slots-grid" style="margin-bottom: 0;">
+            <div class="slots-grid" data-slots-container style="margin-bottom: 0;">
               {% for slot in slots %}
               <button
                 type="button"
@@ -320,7 +322,7 @@
 
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; gap: 8px; flex-wrap: wrap;">
               <h2 class="card-title" style="margin: 0;">Your Details</h2>
-              <span class="badge mono">{{ selected_date_label }} · {{ duration_minutes }} min</span>
+              <span class="badge mono" data-date-summary data-duration="{{ duration_minutes }}">{{ selected_date_label }} · {{ duration_minutes }} min</span>
             </div>
 
             {% if !is_reschedule %}
@@ -387,7 +389,8 @@
     <div class="banner banner-error">{{ error }}</div>
     {% endif %}
 
-    <section class="booking-card">
+    <section class="booking-card" data-booking-swap>
+      <script type="application/json" data-month-slots>{{ month_slots_json|safe }}</script>
       <!-- Column 1: Host & Meeting Details -->
       <div class="booking-col">
         <div class="host-header">
@@ -447,9 +450,9 @@
             {% if cell.is_empty %}
               <div class="cal-day"></div>
             {% else if cell.is_selected %}
-              <a class="cal-day avail selected" href="{{ cell.url }}">{{ cell.day_num }}</a>
+              <a class="cal-day avail selected" href="{{ cell.url }}" data-date-iso="{{ cell.date_iso }}">{{ cell.day_num }}</a>
             {% else if cell.is_available %}
-              <a class="cal-day avail" href="{{ cell.url }}">{{ cell.day_num }}</a>
+              <a class="cal-day avail" href="{{ cell.url }}" data-date-iso="{{ cell.date_iso }}">{{ cell.day_num }}</a>
             {% else %}
               <div class="cal-day">{{ cell.day_num }}</div>
             {% endif %}
@@ -460,14 +463,14 @@
       <!-- Column 3: Available Slots & Inline Booking Form -->
       <div class="booking-col">
         <div style="display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px;">
-          <h3 style="margin: 0; font-family: var(--font-display); font-size: 16px;">{{ selected_date_label }}</h3>
-          <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ slots_count }} slots</span>
+          <h3 data-selected-date-label style="margin: 0; font-family: var(--font-display); font-size: 16px;">{{ selected_date_label }}</h3>
+          <span data-slots-count class="mono" style="font-size: 12px; color: var(--on-surface-variant);">{{ slots_count }} slots</span>
         </div>
 
         {% if slots.is_empty() %}
         <div class="banner banner-info">No open slots on this date. Pick another highlighted day.</div>
         {% else %}
-        <div class="slots-grid">
+        <div class="slots-grid" data-slots-container>
           {% for slot in slots %}
           <button
             type="button"

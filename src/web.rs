@@ -12,9 +12,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::db::{
-    compute_monogram, sanitize_hex_color, sanitize_hex_color_or, validate_wallpaper_data_uri,
-    AppearanceV2Update, AvailabilityRule, BookingError, NewBookingRequest, Settings,
-    MAX_CALENDAR_SOURCES,
+    compute_monogram, decode_image_data_uri, sanitize_hex_color, sanitize_hex_color_or,
+    sha256_hex, wallpaper_url_from_hash, AppearanceV2Update, AvailabilityRule, BookingError,
+    NewBookingRequest, Settings, MAX_CALENDAR_SOURCES,
 };
 use crate::ics::{generate_booking_ics, google_calendar_template_url};
 use crate::mcp::{handle_jsonrpc, parse_scopes};
@@ -23,7 +23,7 @@ use crate::providers::{
     dispatch_notifications, ensure_external_busy_fresh, exchange_google_code,
     google_oauth_authorize_url, provision_meeting, refresh_all_calendar_sources,
     refresh_google_busy_cache, refresh_ics_busy_cache, sync_existing_bookings_to_google,
-    verify_and_test_telegram,
+    trigger_external_busy_refresh_background, verify_and_test_telegram,
 };
 use crate::slots::{
     build_month_grid, common_timezones, compute_slots_for_date, parse_tz, prev_next_month,
@@ -49,6 +49,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/static/app.css", get(serve_css))
         .route("/static/app.js", get(serve_js))
+        .route("/static/wallpaper/:hash", get(serve_wallpaper))
         .route("/static/:ver/app.css", get(serve_css_versioned))
         .route("/static/:ver/app.js", get(serve_js_versioned))
         .route("/mcp", post(mcp_http_handler))
@@ -151,6 +152,59 @@ async fn serve_js_versioned(Path(_ver): Path<String>) -> impl IntoResponse {
         ],
         APP_JS,
     )
+}
+
+async fn serve_wallpaper(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Response {
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found").into_response();
+    }
+
+    if let Ok(guard) = state.wallpaper_cache.lock() {
+        if let Some((ref cached_hash, mime, ref bytes)) = *guard {
+            if cached_hash == &hash {
+                return (
+                    [
+                        (CONTENT_TYPE, mime),
+                        (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    ],
+                    axum::body::Body::from(bytes.to_vec()),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let uri = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_wallpaper_data_uri().ok())
+        .unwrap_or_default();
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || !sha256_hex(trimmed).starts_with(&hash) {
+        return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found").into_response();
+    }
+
+    let Some((mime, raw_bytes)) = decode_image_data_uri(trimmed) else {
+        return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found").into_response();
+    };
+
+    let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(raw_bytes);
+    if let Ok(mut guard) = state.wallpaper_cache.lock() {
+        *guard = Some((hash, mime, shared.clone()));
+    }
+
+    (
+        [
+            (CONTENT_TYPE, mime),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        axum::body::Body::from(shared.to_vec()),
+    )
+        .into_response()
 }
 
 async fn root_redirect(State(state): State<AppState>) -> Redirect {
@@ -373,6 +427,7 @@ struct GuestBookingQuery {
 
 struct CalCellVm {
     day_num: String,
+    date_iso: String,
     url: String,
     is_empty: bool,
     is_available: bool,
@@ -382,6 +437,7 @@ struct CalCellVm {
 struct WeekCellVm {
     weekday_label: &'static str,
     day_num: String,
+    date_iso: String,
     url: String,
     is_available: bool,
     is_selected: bool,
@@ -518,32 +574,28 @@ pub fn build_guest_theme_css(settings: &Settings) -> String {
 
     let bg_rule = match settings.bg_pattern.as_str() {
         "dots" => format!(
-            ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:radial-gradient(rgba({pr},{pg},{pb},{alpha:.3}) 1.15px,transparent 1.15px);background-size:16px 16px;}}"
+            ".guest-page:not(:has(.studio-canvas)),.guest-page .studio-canvas{{background-color:var(--bg);background-image:radial-gradient(rgba({pr},{pg},{pb},{alpha:.3}) 1.15px,transparent 1.15px);background-size:16px 16px;}}"
         ),
         "grid" => format!(
-            ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:linear-gradient(to right,rgba({pr},{pg},{pb},{alpha:.3}) 1px,transparent 1px),linear-gradient(to bottom,rgba({pr},{pg},{pb},{alpha:.3}) 1px,transparent 1px);background-size:24px 24px;}}"
+            ".guest-page:not(:has(.studio-canvas)),.guest-page .studio-canvas{{background-color:var(--bg);background-image:linear-gradient(to right,rgba({pr},{pg},{pb},{alpha:.3}) 1px,transparent 1px),linear-gradient(to bottom,rgba({pr},{pg},{pb},{alpha:.3}) 1px,transparent 1px);background-size:24px 24px;}}"
         ),
         "topo" => format!(
-            ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:repeating-radial-gradient(circle at 18% 22%,transparent 0,transparent 26px,rgba({pr},{pg},{pb},{alpha:.3}) 27px,transparent 28px);}}"
+            ".guest-page:not(:has(.studio-canvas)),.guest-page .studio-canvas{{background-color:var(--bg);background-image:repeating-radial-gradient(circle at 18% 22%,transparent 0,transparent 26px,rgba({pr},{pg},{pb},{alpha:.3}) 27px,transparent 28px);}}"
         ),
         "mesh" => {
             let mesh_b = (alpha * 1.8).min(0.65);
             format!(
-                ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:radial-gradient(at 15% 15%,rgba({pr},{pg},{pb},{alpha:.3}) 0px,transparent 55%),radial-gradient(at 85% 85%,rgba({},{},{},{mesh_b:.3}) 0px,transparent 58%);}}",
+                ".guest-page:not(:has(.studio-canvas)),.guest-page .studio-canvas{{background-color:var(--bg);background-image:radial-gradient(at 15% 15%,rgba({pr},{pg},{pb},{alpha:.3}) 0px,transparent 55%),radial-gradient(at 85% 85%,rgba({},{},{},{mesh_b:.3}) 0px,transparent 58%);}}",
                 sec_rgb.0, sec_rgb.1, sec_rgb.2
             )
         }
         "custom" => {
-            if let Ok(valid_uri) = validate_wallpaper_data_uri(&settings.bg_image_data_uri) {
-                if !valid_uri.is_empty() {
-                    let veil = 1.0 - alpha;
-                    format!(
-                        ".guest-page,.guest-page .studio-canvas{{background-color:var(--bg);background-image:linear-gradient(rgba({},{},{},{veil:.3}),rgba({},{},{},{veil:.3})),url(\"{valid_uri}\");background-size:cover;background-position:center;background-attachment:fixed;}}",
-                        bg_rgb.0, bg_rgb.1, bg_rgb.2, bg_rgb.0, bg_rgb.1, bg_rgb.2
-                    )
-                } else {
-                    String::new()
-                }
+            if let Some(asset_url) = wallpaper_url_from_hash(&settings.bg_image_hash) {
+                let veil = 1.0 - alpha;
+                format!(
+                    ".guest-page:not(:has(.studio-canvas)),.guest-page .studio-canvas{{background-color:var(--bg);background-image:linear-gradient(rgba({},{},{},{veil:.3}),rgba({},{},{},{veil:.3})),url(\"{asset_url}\");background-size:cover;background-position:center;background-attachment:fixed;}}",
+                    bg_rgb.0, bg_rgb.1, bg_rgb.2, bg_rgb.0, bg_rgb.1, bg_rgb.2
+                )
             } else {
                 String::new()
             }
@@ -590,6 +642,7 @@ struct GuestBookingTemplate {
     slots: Vec<SlotVm>,
     slots_count: usize,
     selected_slot_rfc: String,
+    month_slots_json: String,
     has_burn_link: bool,
     burn_token: String,
     burn_token_short: String,
@@ -608,7 +661,7 @@ async fn guest_booking_page(
     Path(slug): Path<String>,
     Query(q): Query<GuestBookingQuery>,
 ) -> Response {
-    ensure_external_busy_fresh(&state, std::time::Duration::from_secs(60)).await;
+    trigger_external_busy_refresh_background(&state, std::time::Duration::from_secs(60));
 
     let (settings, meeting, rules, bookings, busy_blocks, burn_link, reschedule_booking) = {
         let db = match state.db.lock() {
@@ -704,7 +757,7 @@ async fn guest_booking_page(
         .as_deref()
         .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
 
-    let (raw_cells, slot_map) = build_month_grid(
+    let (raw_cells, mut slot_map) = build_month_grid(
         view_year,
         view_month,
         requested_date.unwrap_or(today),
@@ -759,6 +812,7 @@ async fn guest_booking_page(
             };
             CalCellVm {
                 day_num: c.day_num,
+                date_iso: c.date_iso,
                 url,
                 is_empty: c.is_empty,
                 is_available: c.is_available,
@@ -824,7 +878,7 @@ async fn guest_booking_page(
             let is_available = if d.year() == view_year && d.month() == view_month {
                 slot_map.get(&d).map(|v| !v.is_empty()).unwrap_or(false)
             } else {
-                !compute_slots_for_date(
+                let extra = compute_slots_for_date(
                     d,
                     host_tz,
                     guest_tz,
@@ -837,19 +891,50 @@ async fn guest_booking_page(
                     evening_override,
                     now,
                     ignore_id,
-                )
-                .is_empty()
+                );
+                let avail = !extra.is_empty();
+                slot_map.insert(d, extra);
+                avail
             };
             let iso = d.format("%Y-%m-%d").to_string();
             WeekCellVm {
                 weekday_label: week_labels[i as usize],
                 day_num: d.day().to_string(),
+                date_iso: iso.clone(),
                 url: build_query_url(Some(&iso), Some((d.year(), d.month()))),
                 is_available,
                 is_selected: d == selected_date,
             }
         })
         .collect();
+
+    let mut month_slots_obj = serde_json::Map::new();
+    for (d, d_slots) in &slot_map {
+        if d_slots.is_empty() {
+            continue;
+        }
+        let items: Vec<Value> = d_slots
+            .iter()
+            .map(|s| {
+                json!({
+                    "rfc": s.start_rfc3339,
+                    "g": s.guest_label,
+                    "h": s.host_label,
+                    "ov": s.is_override
+                })
+            })
+            .collect();
+        month_slots_obj.insert(
+            d.format("%Y-%m-%d").to_string(),
+            json!({
+                "date_label": d.format("%A, %b %d").to_string(),
+                "slots": items
+            }),
+        );
+    }
+    let month_slots_json = serde_json::to_string(&Value::Object(month_slots_obj))
+        .unwrap_or_else(|_| "{}".to_string())
+        .replace("</", "<\\/");
 
     let prev_week_iso = (selected_date - Duration::days(7))
         .format("%Y-%m-%d")
@@ -912,6 +997,7 @@ async fn guest_booking_page(
         slots_count: slots.len(),
         slots,
         selected_slot_rfc,
+        month_slots_json,
         has_burn_link: burn_link.is_some(),
         burn_token: burn_link
             .as_ref()
@@ -3061,8 +3147,8 @@ async fn admin_appearance_page(
         secondary_auto: settings.secondary_auto,
         bg_pattern: settings.bg_pattern,
         bg_opacity: settings.bg_opacity.clamp(0, 40),
-        has_bg_image: !settings.bg_image_data_uri.trim().is_empty(),
-        bg_image_data_uri: settings.bg_image_data_uri,
+        has_bg_image: wallpaper_url_from_hash(&settings.bg_image_hash).is_some(),
+        bg_image_data_uri: wallpaper_url_from_hash(&settings.bg_image_hash).unwrap_or_default(),
         bg_image_filename: settings.bg_image_filename,
         is_bg_none,
         is_bg_dots,
@@ -3162,8 +3248,13 @@ async fn admin_save_appearance(
         });
 
     match res {
-        Ok(()) => Redirect::to("/admin/appearance?flash=Appearance+and+theme+settings+saved.")
-            .into_response(),
+        Ok(()) => {
+            if let Ok(mut guard) = state.wallpaper_cache.lock() {
+                *guard = None;
+            }
+            Redirect::to("/admin/appearance?flash=Appearance+and+theme+settings+saved.")
+                .into_response()
+        }
         Err(err) => Redirect::to(&format!(
             "/admin/appearance?err={}",
             urlencoding::encode(&err)
@@ -3178,6 +3269,9 @@ async fn admin_reset_appearance(State(state): State<AppState>, headers: HeaderMa
     }
     if let Ok(db) = state.db.lock() {
         let _ = db.reset_appearance();
+    }
+    if let Ok(mut guard) = state.wallpaper_cache.lock() {
+        *guard = None;
     }
     Redirect::to("/admin/appearance?flash=Appearance+reset+to+Editorial+Split+default.")
         .into_response()

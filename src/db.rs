@@ -42,7 +42,7 @@ pub struct Settings {
     pub secondary_auto: bool,
     pub bg_pattern: String,
     pub bg_opacity: i64,
-    pub bg_image_data_uri: String,
+    pub bg_image_hash: String,
     pub bg_image_filename: String,
     pub surface_tone: String,
     pub corner_style: String,
@@ -274,6 +274,7 @@ impl Database {
                 bg_pattern TEXT NOT NULL DEFAULT 'none',
                 bg_opacity INTEGER NOT NULL DEFAULT 15,
                 bg_image_data_uri TEXT NOT NULL DEFAULT '',
+                bg_image_hash TEXT NOT NULL DEFAULT '',
                 bg_image_filename TEXT NOT NULL DEFAULT '',
                 surface_tone TEXT NOT NULL DEFAULT 'warm',
                 corner_style TEXT NOT NULL DEFAULT 'rounded',
@@ -392,6 +393,7 @@ impl Database {
             "ALTER TABLE settings ADD COLUMN bg_pattern TEXT NOT NULL DEFAULT 'none'",
             "ALTER TABLE settings ADD COLUMN bg_opacity INTEGER NOT NULL DEFAULT 15",
             "ALTER TABLE settings ADD COLUMN bg_image_data_uri TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN bg_image_hash TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE settings ADD COLUMN bg_image_filename TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE settings ADD COLUMN surface_tone TEXT NOT NULL DEFAULT 'warm'",
             "ALTER TABLE settings ADD COLUMN corner_style TEXT NOT NULL DEFAULT 'rounded'",
@@ -401,6 +403,26 @@ impl Database {
             "ALTER TABLE settings ADD COLUMN logo_filename TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = self.conn.execute(ddl, []);
+        }
+
+        // Backfill 16-char bg_image_hash once for databases that already have a saved wallpaper
+        let needs_bg_hash: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT bg_image_data_uri FROM settings WHERE id = 1 AND bg_image_data_uri != '' AND bg_image_hash = ''",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(uri) = needs_bg_hash {
+            let trimmed = uri.trim();
+            if !trimmed.is_empty() && validate_wallpaper_data_uri(trimmed).is_ok() {
+                let h = sha256_hex(trimmed);
+                let _ = self.conn.execute(
+                    "UPDATE settings SET bg_image_hash = ?1 WHERE id = 1",
+                    params![&h[..16]],
+                );
+            }
         }
 
         // Seamless migration from single-calendar settings to multi-calendar calendar_sources
@@ -597,7 +619,7 @@ impl Database {
                     layout_theme, brand_name, accent_color, surface_tone, corner_style,
                     hide_powered_by, monogram_fallback, logo_data_uri, logo_filename,
                     secondary_color, secondary_auto, bg_pattern, bg_opacity,
-                    bg_image_data_uri, bg_image_filename
+                    bg_image_hash, bg_image_filename
              FROM settings WHERE id = 1",
             [],
             |r| {
@@ -640,7 +662,7 @@ impl Database {
                     secondary_auto: r.get::<_, i64>(35)? != 0,
                     bg_pattern: r.get(36)?,
                     bg_opacity: r.get(37)?,
-                    bg_image_data_uri: r.get(38)?,
+                    bg_image_hash: r.get(38)?,
                     bg_image_filename: r.get(39)?,
                     allowed_ics_urls: Vec::new(),
                 })
@@ -696,7 +718,7 @@ impl Database {
                 .execute(
                     "UPDATE settings
                      SET secondary_color = ?1, secondary_auto = ?2, bg_pattern = ?3,
-                         bg_opacity = ?4, bg_image_data_uri = '', bg_image_filename = ''
+                         bg_opacity = ?4, bg_image_data_uri = '', bg_image_hash = '', bg_image_filename = ''
                      WHERE id = 1",
                     params![
                         secondary,
@@ -708,6 +730,7 @@ impl Database {
                 .map_err(|e| e.to_string())?;
         } else if !upd.bg_image_data_uri.trim().is_empty() {
             let valid_bg = validate_wallpaper_data_uri(upd.bg_image_data_uri)?;
+            let bg_hash = sha256_hex(&valid_bg)[..16].to_string();
             if pattern == "none" {
                 pattern = "custom";
             }
@@ -715,7 +738,7 @@ impl Database {
                 .execute(
                     "UPDATE settings
                      SET secondary_color = ?1, secondary_auto = ?2, bg_pattern = ?3,
-                         bg_opacity = ?4, bg_image_data_uri = ?5, bg_image_filename = ?6
+                         bg_opacity = ?4, bg_image_data_uri = ?5, bg_image_hash = ?6, bg_image_filename = ?7
                      WHERE id = 1",
                     params![
                         secondary,
@@ -723,6 +746,7 @@ impl Database {
                         pattern,
                         opacity,
                         valid_bg,
+                        bg_hash,
                         clean_bg_fname
                     ],
                 )
@@ -844,6 +868,14 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_wallpaper_data_uri(&self) -> rusqlite::Result<String> {
+        self.conn.query_row(
+            "SELECT bg_image_data_uri FROM settings WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+    }
+
     pub fn reset_appearance(&self) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE settings
@@ -855,6 +887,7 @@ impl Database {
                  bg_pattern = 'none',
                  bg_opacity = 15,
                  bg_image_data_uri = '',
+                 bg_image_hash = '',
                  bg_image_filename = '',
                  surface_tone = 'warm',
                  corner_style = 'rounded',
@@ -2560,6 +2593,74 @@ pub fn validate_logo_data_uri(raw: &str) -> Result<String, String> {
 
 pub fn validate_wallpaper_data_uri(raw: &str) -> Result<String, String> {
     validate_image_data_uri(raw, MAX_WALLPAPER_DATA_URI_LEN, "Background image", "5 MB")
+}
+
+pub fn wallpaper_url_from_hash(hash: &str) -> Option<String> {
+    let trimmed = hash.trim();
+    if trimmed.len() == 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("/static/wallpaper/{trimmed}"))
+    } else {
+        None
+    }
+}
+
+pub fn wallpaper_asset_url(bg_image_data_uri: &str) -> Option<String> {
+    let trimmed = bg_image_data_uri.trim();
+    if trimmed.is_empty() || validate_wallpaper_data_uri(trimmed).is_err() {
+        return None;
+    }
+    let hash = sha256_hex(trimmed);
+    Some(format!("/static/wallpaper/{}", &hash[..16]))
+}
+
+pub fn decode_image_data_uri(raw: &str) -> Option<(&'static str, Vec<u8>)> {
+    let trimmed = raw.trim();
+    const MIME_PREFIXES: &[(&str, &str)] = &[
+        ("data:image/svg+xml;base64,", "image/svg+xml"),
+        ("data:image/png;base64,", "image/png"),
+        ("data:image/webp;base64,", "image/webp"),
+        ("data:image/jpeg;base64,", "image/jpeg"),
+    ];
+    let (prefix, mime) = MIME_PREFIXES
+        .iter()
+        .find(|(p, _)| trimmed.starts_with(*p))?;
+    let payload = &trimmed[prefix.len()..];
+    let bytes = decode_base64(payload)?;
+    Some((*mime, bytes))
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn validate_image_data_uri(

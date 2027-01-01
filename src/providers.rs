@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use base64_mini::encode_base64;
@@ -407,6 +408,40 @@ pub async fn refresh_all_calendar_sources(state: &AppState) -> Result<(usize, us
         }
     }
     Ok((synced_calendars, total_events))
+}
+
+/// Triggers a non-blocking background refresh of external busy blocks when the cache is older than `max_age`.
+/// Never stalls `GET /:slug` renders on external Google/iCal HTTPS latency; deduplicates concurrent refreshes.
+pub fn trigger_external_busy_refresh_background(state: &AppState, max_age: std::time::Duration) {
+    if !max_age.is_zero() {
+        if let Ok(guard) = state.last_external_sync.lock() {
+            if let Some(last) = *guard {
+                if last.elapsed() < max_age {
+                    return;
+                }
+            }
+        }
+    }
+
+    if state
+        .external_sync_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        struct ResetGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard(state_clone.external_sync_in_flight.clone());
+        ensure_external_busy_fresh(&state_clone, std::time::Duration::ZERO).await;
+    });
 }
 
 /// Ensures external calendar busy blocks are refreshed if older than `max_age`.

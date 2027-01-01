@@ -8,6 +8,7 @@ pub mod providers;
 pub mod slots;
 pub mod web;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -20,6 +21,8 @@ pub struct AppState {
     pub outbound: OutboundClient,
     pub version: &'static str,
     pub last_external_sync: Arc<Mutex<Option<Instant>>>,
+    pub external_sync_in_flight: Arc<AtomicBool>,
+    pub wallpaper_cache: Arc<Mutex<Option<(String, &'static str, Arc<[u8]>)>>>,
 }
 
 impl AppState {
@@ -29,6 +32,8 @@ impl AppState {
             outbound: OutboundClient::new(),
             version: env!("CARGO_PKG_VERSION"),
             last_external_sync: Arc::new(Mutex::new(None)),
+            external_sync_in_flight: Arc::new(AtomicBool::new(false)),
+            wallpaper_cache: Arc::new(Mutex::new(None)),
         }
     }
 }
