@@ -831,10 +831,14 @@ fn appearance_themes_colors_logo_validation_and_reset() {
     assert_eq!(sidebar.logo_data_uri, valid_svg_uri);
     assert_eq!(sidebar.surface_tone, "carbon");
 
-    // Rejects malicious / invalid data URIs (XSS / HTML / javascript)
+    // Rejects malicious / invalid data URIs (XSS / HTML / javascript) and enforces 5 MB limit
     assert!(rustcal::db::validate_logo_data_uri("javascript:alert(1)").is_err());
     assert!(rustcal::db::validate_logo_data_uri("data:text/html;base64,PHNjcmlwdD4=").is_err());
     assert!(rustcal::db::validate_logo_data_uri("data:image/svg+xml,<svg onload=alert(1)>").is_err());
+    let large_logo_b64 = format!("data:image/webp;base64,{}", "A".repeat(4_000_000));
+    assert!(rustcal::db::validate_logo_data_uri(&large_logo_b64).is_ok());
+    let oversized_logo_b64 = format!("data:image/webp;base64,{}", "A".repeat(7_300_000));
+    assert!(rustcal::db::validate_logo_data_uri(&oversized_logo_b64).is_err());
 
     // Reset restores Editorial Split defaults and clears logo
     db.reset_appearance().expect("reset appearance");
@@ -1116,4 +1120,494 @@ fn appearance_v2_secondary_harmony_and_background_patterns() {
     assert_eq!(reset.bg_opacity, 15);
     assert!(reset.bg_image_hash.is_empty());
     assert!(db.get_wallpaper_data_uri().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn favicon_routes_brand_dynamic_accent_and_custom_logo() {
+    // 1. Unit checks for SVG rendering & contrast fallback
+    let brand_svg = rustcal::favicon::render_slot_pills_favicon_svg("#903F00");
+    assert!(brand_svg.contains(r##"fill="#903F00""##));
+    assert!(brand_svg.contains(r##"fill="#FDFBF7""##));
+    assert!(brand_svg.contains(r##"fill="#FBBF24""##));
+    assert!(brand_svg.contains(r##"fill="#C97A4B""##));
+
+    let dark_green_svg = rustcal::favicon::render_slot_pills_favicon_svg("#122315");
+    assert!(dark_green_svg.contains(r##"fill="#122315""##));
+    assert!(dark_green_svg.contains(r##"fill="#FDFBF7""##));
+    assert!(dark_green_svg.contains(r##"fill="#FBBF24""##));
+
+    let bright_yellow_svg = rustcal::favicon::render_slot_pills_favicon_svg("#FACC15");
+    assert!(bright_yellow_svg.contains(r##"fill="#FACC15""##));
+    assert!(bright_yellow_svg.contains(r##"fill="#18181B""##));
+    assert!(bright_yellow_svg.contains(r##"fill="#903F00""##));
+
+    // 2. Unit checks for pure-Rust ICO (32x32 PNG-in-ICO) and 180x180 Apple Touch Icon PNG
+    let ico = rustcal::favicon::brand_favicon_ico_bytes();
+    assert!(ico.len() > 64);
+    assert_eq!(&ico[0..6], &[0x00, 0x00, 0x01, 0x00, 0x01, 0x00]);
+    assert_eq!(ico[6], 32);
+    assert_eq!(ico[7], 32);
+    assert_eq!(&ico[22..30], b"\x89PNG\r\n\x1a\n");
+
+    let touch = rustcal::favicon::brand_apple_touch_icon_bytes();
+    assert_eq!(&touch[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&touch[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes([touch[16], touch[17], touch[18], touch[19]]), 180);
+    assert_eq!(u32::from_be_bytes([touch[20], touch[21], touch[22], touch[23]]), 180);
+
+    // 3. End-to-end HTTP router verification
+    let db = Database::open_in_memory().expect("db");
+    db.update_appearance_v2(rustcal::db::AppearanceV2Update {
+        layout_theme: "sidebar",
+        brand_name: "Carter Studio",
+        accent_color: "#122315",
+        secondary_color: "#EEF2FF",
+        secondary_auto: true,
+        bg_pattern: "none",
+        bg_opacity: 15,
+        surface_tone: "warm",
+        corner_style: "rounded",
+        hide_powered_by: false,
+        monogram_fallback: true,
+        logo_data_uri: "",
+        logo_filename: "",
+        clear_logo: false,
+        bg_image_data_uri: "",
+        bg_image_filename: "",
+        clear_bg_image: false,
+    })
+    .expect("set accent color");
+
+    let state = AppState::new(db);
+    let app = rustcal::web::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Root brand SVG, ICO, and Apple Touch Icon
+    let resp_svg = client.get(format!("{base}/favicon.svg")).send().await.unwrap();
+    assert_eq!(resp_svg.status(), 200);
+    assert!(resp_svg
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("image/svg+xml"));
+    let svg_body = resp_svg.text().await.unwrap();
+    assert!(svg_body.contains(r##"fill="#903F00""##));
+
+    let resp_ico = client.get(format!("{base}/favicon.ico")).send().await.unwrap();
+    assert_eq!(resp_ico.status(), 200);
+    assert_eq!(
+        resp_ico.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/x-icon"
+    );
+    assert_eq!(resp_ico.bytes().await.unwrap().as_ref(), ico);
+
+    let resp_touch = client
+        .get(format!("{base}/apple-touch-icon.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_touch.status(), 200);
+    assert_eq!(
+        resp_touch.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/png"
+    );
+    assert_eq!(resp_touch.bytes().await.unwrap().as_ref(), touch);
+
+    // Dynamic accent-tinted guest favicon
+    let resp_dyn = client
+        .get(format!("{base}/static/favicon/122315.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_dyn.status(), 200);
+    assert!(resp_dyn.text().await.unwrap().contains(r##"fill="#122315""##));
+
+    // Guest booking page links dynamic accent-tinted favicon when no custom logo is set
+    let resp_guest = client.get(format!("{base}/30m")).send().await.unwrap();
+    assert_eq!(resp_guest.status(), 200);
+    let guest_html = resp_guest.text().await.unwrap();
+    assert!(
+        guest_html.contains(r#"<link rel="icon" type="image/svg+xml" href="/static/favicon/122315.svg">"#),
+        "Expected accent-tinted favicon link in /30m HTML"
+    );
+
+    // Admin login page links brand versioned favicon
+    let resp_login = client.get(format!("{base}/admin/login")).send().await.unwrap();
+    assert_eq!(resp_login.status(), 200);
+    let login_html = resp_login.text().await.unwrap();
+    assert!(login_html.contains("/favicon.svg"));
+    assert!(login_html.contains(r#"href="/favicon.ico""#));
+
+    // Upload a custom PNG logo and confirm /30m links /static/logo/:hash and endpoint serves decoded PNG
+    let valid_png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let logo_hash = &rustcal::db::sha256_hex(valid_png_uri)[..16];
+    state
+        .db
+        .lock()
+        .unwrap()
+        .update_appearance_v2(rustcal::db::AppearanceV2Update {
+            layout_theme: "sidebar",
+            brand_name: "Carter Studio",
+            accent_color: "#122315",
+            secondary_color: "#EEF2FF",
+            secondary_auto: true,
+            bg_pattern: "none",
+            bg_opacity: 15,
+            surface_tone: "warm",
+            corner_style: "rounded",
+            hide_powered_by: false,
+            monogram_fallback: true,
+            logo_data_uri: valid_png_uri,
+            logo_filename: "logo.png",
+            clear_logo: false,
+            bg_image_data_uri: "",
+            bg_image_filename: "",
+            clear_bg_image: false,
+        })
+        .expect("set custom logo");
+
+    let resp_guest_logo = client.get(format!("{base}/30m")).send().await.unwrap();
+    assert_eq!(resp_guest_logo.status(), 200);
+    let guest_logo_html = resp_guest_logo.text().await.unwrap();
+    let expected_logo_href = format!("/static/logo/{logo_hash}");
+    assert!(
+        guest_logo_html.contains(&format!(
+            r#"<link rel="icon" type="image/png" href="{expected_logo_href}">"#
+        )),
+        "Expected custom logo favicon link {expected_logo_href} in /30m HTML"
+    );
+
+    let resp_logo = client
+        .get(format!("{base}{expected_logo_href}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_logo.status(), 200);
+    assert_eq!(
+        resp_logo.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/png"
+    );
+    let logo_bytes = resp_logo.bytes().await.unwrap();
+    assert_eq!(&logo_bytes[..4], b"\x89PNG");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn public_host_directory_appearance_themes_topic_colors_and_drilldown() {
+    let db = Database::open_in_memory().expect("db");
+    db.bootstrap_admin_password("testpass").expect("bootstrap");
+
+    // Create 3 topics: 2 listed on directory with distinct colors + 1 direct-link-only
+    db.upsert_meeting_type_full(
+        "30m",
+        "Introductory Chat",
+        30,
+        "Google Meet",
+        "First conversation to explore fit.",
+        "#F97316",
+        true,
+    )
+    .expect("30m");
+    db.upsert_meeting_type_full(
+        "offsite",
+        "Executive Offsite Prep",
+        120,
+        "Google Meet",
+        "Deep-dive quarterly planning.",
+        "#10B981",
+        true,
+    )
+    .expect("offsite");
+    db.upsert_meeting_type_full(
+        "vip-board",
+        "Board & Investor Briefing",
+        45,
+        "Private Room",
+        "Direct link only session.",
+        "#3730A3",
+        false,
+    )
+    .expect("vip-board");
+
+    let burn = db
+        .create_burn_link("30m", "Emma Clarke", false)
+        .expect("burn link");
+
+    let valid_png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let avatar_hash = &rustcal::db::sha256_hex(valid_png_uri)[..16];
+
+    // Confirm 5 MB avatar validation bounds (~3 MB accepted, >5 MB rejected)
+    let large_avatar_b64 = format!("data:image/webp;base64,{}", "A".repeat(4_000_000));
+    assert!(rustcal::db::validate_avatar_data_uri(&large_avatar_b64).is_ok());
+    let oversized_avatar_b64 = format!("data:image/webp;base64,{}", "A".repeat(7_300_000));
+    assert!(rustcal::db::validate_avatar_data_uri(&oversized_avatar_b64).is_err());
+
+    db.update_public_profile(rustcal::db::PublicProfileUpdate {
+        host_name: "Claire Bennett",
+        root_mode: "directory",
+        host_headline: "Executive Coach & Product Advisor",
+        welcome_message: "Welcome to my scheduling page.\nChoose a session topic below.",
+        avatar_data_uri: valid_png_uri,
+        avatar_filename: "claire.png",
+        clear_avatar: false,
+    })
+    .expect("update public profile");
+
+    let state = AppState::new(db);
+    let app = rustcal::web::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let no_redirect_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{addr}");
+
+    // 1. Editorial Split theme (default)
+    let r_ed = no_redirect_client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(r_ed.status(), 200);
+    let html_ed = r_ed.text().await.unwrap();
+    assert!(html_ed.contains("Claire Bennett"));
+    assert!(html_ed.contains("dir-editorial-profile"));
+    assert!(html_ed.contains("Introductory Chat"));
+    assert!(html_ed.contains("Executive Offsite Prep"));
+    assert!(html_ed.contains("2 hr"));
+    assert!(html_ed.contains("#F97316"));
+    assert!(html_ed.contains("#10B981"));
+    assert!(!html_ed.contains("Board &amp; Investor Briefing"));
+    assert!(!html_ed.contains("/vip-board"));
+    let expected_avatar_url = format!("/static/avatar/{avatar_hash}");
+    assert!(html_ed.contains(&expected_avatar_url));
+
+    // Verify immutable avatar binary endpoint
+    let r_av = no_redirect_client
+        .get(format!("{base}{expected_avatar_url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_av.status(), 200);
+    assert_eq!(r_av.headers().get("content-type").unwrap().to_str().unwrap(), "image/png");
+    assert_eq!(&r_av.bytes().await.unwrap()[..4], b"\x89PNG");
+
+    // 2. Minimal Centered theme -> Option A centered layout
+    state
+        .db
+        .lock()
+        .unwrap()
+        .update_appearance(
+            "centered",
+            "Bennett Advisory",
+            "#3730A3",
+            "crisp",
+            "pill",
+            false,
+            true,
+            "",
+            "",
+            false,
+        )
+        .unwrap();
+    let r_cen = no_redirect_client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(r_cen.status(), 200);
+    let html_cen = r_cen.text().await.unwrap();
+    assert!(html_cen.contains("dir-centered-header"));
+    assert!(html_cen.contains("Executive Coach &amp; Product Advisor"));
+
+    // 3. Studio Sidebar theme -> Option B sidebar + canvas layout
+    state
+        .db
+        .lock()
+        .unwrap()
+        .update_appearance(
+            "sidebar",
+            "Bennett Advisory",
+            "#091E06",
+            "slate",
+            "rounded",
+            false,
+            true,
+            "",
+            "",
+            false,
+        )
+        .unwrap();
+    let r_side = no_redirect_client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(r_side.status(), 200);
+    let html_side = r_side.text().await.unwrap();
+    assert!(html_side.contains("studio-split"));
+    assert!(html_side.contains("Choose a Session"));
+    assert!(html_side.contains("Introductory Chat"));
+    assert!(!html_side.contains("Board &amp; Investor Briefing"));
+
+    // 4. Drill-down /:slug for listed topic includes <- All sessions & topic dot
+    let r_drill = no_redirect_client.get(format!("{base}/30m")).send().await.unwrap();
+    assert_eq!(r_drill.status(), 200);
+    let html_drill = r_drill.text().await.unwrap();
+    assert!(html_drill.contains("All sessions"));
+    assert!(html_drill.contains("#F97316"));
+    assert!(html_drill.contains(&expected_avatar_url));
+
+    // 5. Direct-link-only topic works directly and omits <- All sessions
+    let r_vip = no_redirect_client
+        .get(format!("{base}/vip-board"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_vip.status(), 200);
+    let html_vip = r_vip.text().await.unwrap();
+    assert!(html_vip.contains("Board &amp; Investor Briefing"));
+    assert!(!html_vip.contains("All sessions"));
+
+    // 6. Single-use personal invite link omits <- All sessions so guest stays in invite flow
+    let r_burn = no_redirect_client
+        .get(format!("{base}/30m?t={}", burn.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_burn.status(), 200);
+    let html_burn = r_burn.text().await.unwrap();
+    assert!(html_burn.contains("Emma Clarke"));
+    assert!(!html_burn.contains("All sessions"));
+
+    // 7. Resetting Appearance must preserve Public Profile (root_mode, headline, avatar)
+    state.db.lock().unwrap().reset_appearance().unwrap();
+    let after_reset = state.db.lock().unwrap().get_settings().unwrap();
+    assert_eq!(after_reset.root_mode, "directory");
+    assert_eq!(after_reset.host_headline, "Executive Coach & Product Advisor");
+    assert_eq!(after_reset.avatar_hash, avatar_hash);
+
+    // 7b. Saving a compressed WebP avatar serves Content-Type: image/webp from /static/avatar/:hash
+    let valid_webp_uri = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+    let webp_hash = &rustcal::db::sha256_hex(valid_webp_uri)[..16];
+    state
+        .db
+        .lock()
+        .unwrap()
+        .update_public_profile(rustcal::db::PublicProfileUpdate {
+            host_name: "",
+            root_mode: "directory",
+            host_headline: "Executive Coach & Product Advisor",
+            welcome_message: "Welcome",
+            avatar_data_uri: valid_webp_uri,
+            avatar_filename: "claire.jpg · 3.40 MB → 18.2 KB",
+            clear_avatar: false,
+        })
+        .unwrap();
+    if let Ok(mut guard) = state.avatar_cache.lock() {
+        *guard = None;
+    }
+    let r_webp = no_redirect_client
+        .get(format!("{base}/static/avatar/{webp_hash}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_webp.status(), 200);
+    assert_eq!(
+        r_webp.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/webp"
+    );
+    assert_eq!(state.db.lock().unwrap().get_settings().unwrap().host_name, "Claire Bennett");
+
+    // 8. Redirect mode sends GET / to default active slug
+    state
+        .db
+        .lock()
+        .unwrap()
+        .update_public_profile(rustcal::db::PublicProfileUpdate {
+            host_name: "",
+            root_mode: "redirect",
+            host_headline: "Executive Coach & Product Advisor",
+            welcome_message: "Welcome",
+            avatar_data_uri: "",
+            avatar_filename: "",
+            clear_avatar: false,
+        })
+        .unwrap();
+    let r_redir = no_redirect_client.get(format!("{base}/")).send().await.unwrap();
+    assert!(r_redir.status().is_redirection());
+    assert_eq!(
+        r_redir.headers().get("location").unwrap().to_str().unwrap(),
+        "/30m"
+    );
+
+    // 9. Admin tab split: Public Home Page (/) lives in /admin/appearance and saves atomically with Appearance
+    let session_tok = state.db.lock().unwrap().create_admin_session().unwrap();
+    let cookie_hdr = format!("rustcal_session={session_tok}");
+
+    let r_admin = no_redirect_client
+        .get(format!("{base}/admin"))
+        .header("cookie", &cookie_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_admin.status(), 200);
+    let admin_html = r_admin.text().await.unwrap();
+    assert!(!admin_html.contains("Root Page Behavior"));
+    assert!(admin_html.contains("/admin/appearance"));
+
+    let r_app = no_redirect_client
+        .get(format!("{base}/admin/appearance"))
+        .header("cookie", &cookie_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_app.status(), 200);
+    let app_html = r_app.text().await.unwrap();
+    assert!(app_html.contains("Public Home Page"));
+    assert!(app_html.contains("Root Page Behavior"));
+    assert!(app_html.contains(r#"id="host-name-input""#));
+
+    let r_save = no_redirect_client
+        .post(format!("{base}/admin/appearance"))
+        .header("cookie", &cookie_hdr)
+        .form(&[
+            ("root_mode", "directory"),
+            ("host_name", "Claire Bennett Updated"),
+            ("host_headline", "Principal Advisor"),
+            ("welcome_message", "Book any session below."),
+            ("avatar_data_uri", valid_webp_uri),
+            ("avatar_filename", "claire.webp"),
+            ("layout_theme", "centered"),
+            ("brand_name", "Bennett Advisory"),
+            ("accent_color", "#0F766E"),
+            ("secondary_color", "#F0FDFA"),
+            ("secondary_auto", "1"),
+            ("bg_pattern", "dots"),
+            ("bg_opacity", "15"),
+            ("surface_tone", "crisp"),
+            ("corner_style", "rounded"),
+            ("monogram_fallback", "1"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert!(r_save.status().is_redirection());
+    let updated_s = state.db.lock().unwrap().get_settings().unwrap();
+    assert_eq!(updated_s.root_mode, "directory");
+    assert_eq!(updated_s.host_name, "Claire Bennett Updated");
+    assert_eq!(updated_s.host_headline, "Principal Advisor");
+    assert_eq!(updated_s.welcome_message, "Book any session below.");
+    assert_eq!(updated_s.layout_theme, "centered");
+    assert_eq!(updated_s.accent_color, "#0F766E");
+    assert_eq!(updated_s.avatar_hash, webp_hash);
+
+    server.abort();
 }

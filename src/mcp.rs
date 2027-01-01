@@ -172,7 +172,9 @@ pub fn tool_definitions() -> Value {
                     "title": { "type": "string", "description": "Display title shown to invitees" },
                     "duration_minutes": { "type": "integer", "minimum": 10, "maximum": 240 },
                     "location_label": { "type": "string", "description": "Badge label, defaults to 'Google Meet / Auto-Jitsi'" },
-                    "description": { "type": "string", "description": "Optional meeting description" }
+                    "description": { "type": "string", "description": "Optional meeting description" },
+                    "topic_color": { "type": "string", "description": "Optional hex color dot for the topic directory, e.g. '#F97316'" },
+                    "show_on_directory": { "type": "boolean", "description": "Whether to list this topic on the public home page (/); defaults to true" }
                 },
                 "required": ["slug", "title", "duration_minutes"]
             }
@@ -429,6 +431,8 @@ fn execute_tool(
                         description: String::new(),
                         location_label: String::new(),
                         active: true,
+                        topic_color: "#F97316".to_string(),
+                        show_on_directory: true,
                     });
                 (updated, settings, meeting)
             };
@@ -471,6 +475,8 @@ fn execute_tool(
                 .get("description")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let topic_color_opt = args.get("topic_color").and_then(|v| v.as_str());
+            let show_dir_opt = args.get("show_on_directory").and_then(|v| v.as_bool());
 
             let db = state
                 .db
@@ -479,9 +485,27 @@ fn execute_tool(
             let settings = db
                 .get_settings()
                 .map_err(|e| (-32603, e.to_string()))?;
-            let mt = db
-                .upsert_meeting_type(slug, title, duration, location_label, description)
-                .map_err(|e| (-32602, e))?;
+            let mt = if topic_color_opt.is_some() || show_dir_opt.is_some() {
+                let existing = db.get_meeting_type_by_slug(slug).ok().flatten();
+                let color = topic_color_opt
+                    .or_else(|| existing.as_ref().map(|m| m.topic_color.as_str()))
+                    .unwrap_or("#F97316");
+                let show_dir = show_dir_opt
+                    .or_else(|| existing.as_ref().map(|m| m.show_on_directory))
+                    .unwrap_or(true);
+                db.upsert_meeting_type_full(
+                    slug,
+                    title,
+                    duration,
+                    location_label,
+                    description,
+                    color,
+                    show_dir,
+                )
+            } else {
+                db.upsert_meeting_type(slug, title, duration, location_label, description)
+            }
+            .map_err(|e| (-32602, e))?;
             let public_url = format!(
                 "{}/{}",
                 settings.public_base_url.trim_end_matches('/'),
@@ -494,6 +518,8 @@ fn execute_tool(
                 "duration_minutes": mt.duration_minutes,
                 "location_label": mt.location_label,
                 "description": mt.description,
+                "topic_color": mt.topic_color,
+                "show_on_directory": mt.show_on_directory,
                 "public_url": public_url
             }))
             .unwrap_or_default())

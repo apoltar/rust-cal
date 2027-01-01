@@ -8,6 +8,18 @@ use sha2::{Digest, Sha256};
 
 pub const MAX_CALENDAR_SOURCES: usize = 5;
 
+pub const TOPIC_COLOR_PRESETS: &[(&str, &str)] = &[
+    ("#F97316", "Coral"),
+    ("#10B981", "Emerald"),
+    ("#7C3AED", "Violet"),
+    ("#EC4899", "Rose"),
+    ("#06B6D4", "Cyan"),
+    ("#3730A3", "Indigo"),
+];
+
+pub const DEFAULT_WELCOME_MESSAGE: &str =
+    "Welcome to my scheduling page. Choose a session topic below to pick a time that works for you.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub initialized: bool,
@@ -50,6 +62,11 @@ pub struct Settings {
     pub monogram_fallback: bool,
     pub logo_data_uri: String,
     pub logo_filename: String,
+    pub root_mode: String, // "directory" | "redirect"
+    pub host_headline: String,
+    pub welcome_message: String,
+    pub avatar_hash: String,
+    pub avatar_filename: String,
     pub allowed_ics_urls: Vec<String>,
 }
 
@@ -90,6 +107,17 @@ pub struct AppearanceV2Update<'a> {
     pub clear_bg_image: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct PublicProfileUpdate<'a> {
+    pub host_name: &'a str,
+    pub root_mode: &'a str,
+    pub host_headline: &'a str,
+    pub welcome_message: &'a str,
+    pub avatar_data_uri: &'a str,
+    pub avatar_filename: &'a str,
+    pub clear_avatar: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingType {
     pub id: i64,
@@ -99,6 +127,8 @@ pub struct MeetingType {
     pub description: String,
     pub location_label: String,
     pub active: bool,
+    pub topic_color: String,
+    pub show_on_directory: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,7 +311,13 @@ impl Database {
                 hide_powered_by INTEGER NOT NULL DEFAULT 0,
                 monogram_fallback INTEGER NOT NULL DEFAULT 1,
                 logo_data_uri TEXT NOT NULL DEFAULT '',
-                logo_filename TEXT NOT NULL DEFAULT ''
+                logo_filename TEXT NOT NULL DEFAULT '',
+                root_mode TEXT NOT NULL DEFAULT 'directory',
+                host_headline TEXT NOT NULL DEFAULT '',
+                welcome_message TEXT NOT NULL DEFAULT 'Welcome to my scheduling page. Choose a session topic below to pick a time that works for you.',
+                avatar_data_uri TEXT NOT NULL DEFAULT '',
+                avatar_hash TEXT NOT NULL DEFAULT '',
+                avatar_filename TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS calendar_sources (
@@ -306,7 +342,9 @@ impl Database {
                 duration_minutes INTEGER NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
                 location_label TEXT NOT NULL DEFAULT 'Google Meet / Auto-Jitsi',
-                active INTEGER NOT NULL DEFAULT 1
+                active INTEGER NOT NULL DEFAULT 1,
+                topic_color TEXT NOT NULL DEFAULT '#F97316',
+                show_on_directory INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS availability_rules (
@@ -401,8 +439,36 @@ impl Database {
             "ALTER TABLE settings ADD COLUMN monogram_fallback INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE settings ADD COLUMN logo_data_uri TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE settings ADD COLUMN logo_filename TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN root_mode TEXT NOT NULL DEFAULT 'directory'",
+            "ALTER TABLE settings ADD COLUMN host_headline TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN welcome_message TEXT NOT NULL DEFAULT 'Welcome to my scheduling page. Choose a session topic below to pick a time that works for you.'",
+            "ALTER TABLE settings ADD COLUMN avatar_data_uri TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN avatar_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE settings ADD COLUMN avatar_filename TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE meeting_types ADD COLUMN topic_color TEXT NOT NULL DEFAULT '#F97316'",
+            "ALTER TABLE meeting_types ADD COLUMN show_on_directory INTEGER NOT NULL DEFAULT 1",
         ] {
             let _ = self.conn.execute(ddl, []);
+        }
+
+        // Backfill 16-char avatar_hash once for databases that already have a saved host photo
+        let needs_avatar_hash: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT avatar_data_uri FROM settings WHERE id = 1 AND avatar_data_uri != '' AND avatar_hash = ''",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(uri) = needs_avatar_hash {
+            let trimmed = uri.trim();
+            if !trimmed.is_empty() && validate_avatar_data_uri(trimmed).is_ok() {
+                let h = sha256_hex(trimmed);
+                let _ = self.conn.execute(
+                    "UPDATE settings SET avatar_hash = ?1 WHERE id = 1",
+                    params![&h[..16]],
+                );
+            }
         }
 
         // Backfill 16-char bg_image_hash once for databases that already have a saved wallpaper
@@ -619,7 +685,8 @@ impl Database {
                     layout_theme, brand_name, accent_color, surface_tone, corner_style,
                     hide_powered_by, monogram_fallback, logo_data_uri, logo_filename,
                     secondary_color, secondary_auto, bg_pattern, bg_opacity,
-                    bg_image_hash, bg_image_filename
+                    bg_image_hash, bg_image_filename,
+                    root_mode, host_headline, welcome_message, avatar_hash, avatar_filename
              FROM settings WHERE id = 1",
             [],
             |r| {
@@ -664,6 +731,11 @@ impl Database {
                     bg_opacity: r.get(37)?,
                     bg_image_hash: r.get(38)?,
                     bg_image_filename: r.get(39)?,
+                    root_mode: r.get(40)?,
+                    host_headline: r.get(41)?,
+                    welcome_message: r.get(42)?,
+                    avatar_hash: r.get(43)?,
+                    avatar_filename: r.get(44)?,
                     allowed_ics_urls: Vec::new(),
                 })
             },
@@ -874,6 +946,75 @@ impl Database {
             [],
             |r| r.get(0),
         )
+    }
+
+    pub fn get_avatar_data_uri(&self) -> rusqlite::Result<String> {
+        self.conn.query_row(
+            "SELECT avatar_data_uri FROM settings WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn update_public_profile(&self, upd: PublicProfileUpdate<'_>) -> Result<(), String> {
+        let mode = if upd.root_mode.trim() == "redirect" {
+            "redirect"
+        } else {
+            "directory"
+        };
+        let clean_name: String = upd.host_name.trim().chars().take(80).collect();
+        let headline: String = upd.host_headline.trim().chars().take(120).collect();
+        let welcome: String = upd
+            .welcome_message
+            .replace("\r\n", "\n")
+            .trim()
+            .chars()
+            .take(600)
+            .collect();
+        let clean_fname: String = upd.avatar_filename.trim().chars().take(96).collect();
+
+        if upd.clear_avatar {
+            self.conn
+                .execute(
+                    "UPDATE settings
+                     SET root_mode = ?1, host_headline = ?2, welcome_message = ?3,
+                         avatar_data_uri = '', avatar_hash = '', avatar_filename = ''
+                     WHERE id = 1",
+                    params![mode, headline, welcome],
+                )
+                .map_err(|e| e.to_string())?;
+        } else if !upd.avatar_data_uri.trim().is_empty() {
+            let valid_avatar = validate_avatar_data_uri(upd.avatar_data_uri)?;
+            let hash = sha256_hex(&valid_avatar)[..16].to_string();
+            self.conn
+                .execute(
+                    "UPDATE settings
+                     SET root_mode = ?1, host_headline = ?2, welcome_message = ?3,
+                         avatar_data_uri = ?4, avatar_hash = ?5, avatar_filename = ?6
+                     WHERE id = 1",
+                    params![mode, headline, welcome, valid_avatar, hash, clean_fname],
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE settings
+                     SET root_mode = ?1, host_headline = ?2, welcome_message = ?3
+                     WHERE id = 1",
+                    params![mode, headline, welcome],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        if !clean_name.is_empty() {
+            self.conn
+                .execute(
+                    "UPDATE settings SET host_name = ?1 WHERE id = 1",
+                    params![clean_name],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn reset_appearance(&self) -> rusqlite::Result<()> {
@@ -1557,7 +1698,7 @@ impl Database {
 
     pub fn list_meeting_types(&self) -> rusqlite::Result<Vec<MeetingType>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, title, duration_minutes, description, location_label, active
+            "SELECT id, slug, title, duration_minutes, description, location_label, active, topic_color, show_on_directory
              FROM meeting_types WHERE active = 1 ORDER BY duration_minutes ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1569,6 +1710,29 @@ impl Database {
                 description: r.get(4)?,
                 location_label: r.get(5)?,
                 active: r.get::<_, i64>(6)? != 0,
+                topic_color: sanitize_topic_color(&r.get::<_, String>(7)?),
+                show_on_directory: r.get::<_, i64>(8)? != 0,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn list_directory_meeting_types(&self) -> rusqlite::Result<Vec<MeetingType>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, slug, title, duration_minutes, description, location_label, active, topic_color, show_on_directory
+             FROM meeting_types WHERE active = 1 AND show_on_directory = 1 ORDER BY duration_minutes ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MeetingType {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                title: r.get(2)?,
+                duration_minutes: r.get(3)?,
+                description: r.get(4)?,
+                location_label: r.get(5)?,
+                active: r.get::<_, i64>(6)? != 0,
+                topic_color: sanitize_topic_color(&r.get::<_, String>(7)?),
+                show_on_directory: r.get::<_, i64>(8)? != 0,
             })
         })?;
         rows.collect()
@@ -1576,7 +1740,7 @@ impl Database {
 
     pub fn list_all_meeting_types(&self) -> rusqlite::Result<Vec<MeetingType>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, slug, title, duration_minutes, description, location_label, active
+            "SELECT id, slug, title, duration_minutes, description, location_label, active, topic_color, show_on_directory
              FROM meeting_types ORDER BY active DESC, duration_minutes ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1588,6 +1752,8 @@ impl Database {
                 description: r.get(4)?,
                 location_label: r.get(5)?,
                 active: r.get::<_, i64>(6)? != 0,
+                topic_color: sanitize_topic_color(&r.get::<_, String>(7)?),
+                show_on_directory: r.get::<_, i64>(8)? != 0,
             })
         })?;
         rows.collect()
@@ -1601,6 +1767,13 @@ impl Database {
         location_label: &str,
         description: &str,
     ) -> Result<MeetingType, String> {
+        let existing_count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM meeting_types", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize;
+        let default_color = TOPIC_COLOR_PRESETS[existing_count % TOPIC_COLOR_PRESETS.len()].0;
+
         let clean_slug = validate_meeting_slug(slug)?;
         let clean_title = title.trim();
         if clean_title.is_empty() {
@@ -1616,15 +1789,62 @@ impl Database {
 
         self.conn
             .execute(
-                "INSERT INTO meeting_types (slug, title, duration_minutes, description, location_label, active)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1)
+                "INSERT INTO meeting_types (slug, title, duration_minutes, description, location_label, active, topic_color, show_on_directory)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 1)
                  ON CONFLICT(slug) DO UPDATE SET
                    title = excluded.title,
                    duration_minutes = excluded.duration_minutes,
                    description = excluded.description,
                    location_label = excluded.location_label,
                    active = 1",
-                params![clean_slug, clean_title, duration, desc, location],
+                params![clean_slug, clean_title, duration, desc, location, default_color],
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.get_meeting_type_by_slug(&clean_slug)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Failed to load saved meeting type.".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_meeting_type_full(
+        &self,
+        slug: &str,
+        title: &str,
+        duration_minutes: i64,
+        location_label: &str,
+        description: &str,
+        topic_color: &str,
+        show_on_directory: bool,
+    ) -> Result<MeetingType, String> {
+        let clean_slug = validate_meeting_slug(slug)?;
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err("Meeting title is required.".to_string());
+        }
+        let duration = duration_minutes.clamp(10, 240);
+        let location = if location_label.trim().is_empty() {
+            "Google Meet / Auto-Jitsi"
+        } else {
+            location_label.trim()
+        };
+        let desc = description.trim();
+        let color = sanitize_topic_color(topic_color);
+        let show_dir = if show_on_directory { 1_i64 } else { 0_i64 };
+
+        self.conn
+            .execute(
+                "INSERT INTO meeting_types (slug, title, duration_minutes, description, location_label, active, topic_color, show_on_directory)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)
+                 ON CONFLICT(slug) DO UPDATE SET
+                   title = excluded.title,
+                   duration_minutes = excluded.duration_minutes,
+                   description = excluded.description,
+                   location_label = excluded.location_label,
+                   topic_color = excluded.topic_color,
+                   show_on_directory = excluded.show_on_directory,
+                   active = 1",
+                params![clean_slug, clean_title, duration, desc, location, color, show_dir],
             )
             .map_err(|e| e.to_string())?;
 
@@ -1636,7 +1856,7 @@ impl Database {
     pub fn get_meeting_type_by_id(&self, id: i64) -> rusqlite::Result<Option<MeetingType>> {
         self.conn
             .query_row(
-                "SELECT id, slug, title, duration_minutes, description, location_label, active
+                "SELECT id, slug, title, duration_minutes, description, location_label, active, topic_color, show_on_directory
                  FROM meeting_types WHERE id = ?1",
                 params![id],
                 |r| {
@@ -1648,6 +1868,8 @@ impl Database {
                         description: r.get(4)?,
                         location_label: r.get(5)?,
                         active: r.get::<_, i64>(6)? != 0,
+                        topic_color: sanitize_topic_color(&r.get::<_, String>(7)?),
+                        show_on_directory: r.get::<_, i64>(8)? != 0,
                     })
                 },
             )
@@ -1663,6 +1885,34 @@ impl Database {
         location_label: &str,
         description: &str,
     ) -> Result<MeetingType, String> {
+        let existing = self
+            .get_meeting_type_by_id(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Meeting type not found.".to_string())?;
+        self.update_meeting_type_by_id_full(
+            id,
+            slug,
+            title,
+            duration_minutes,
+            location_label,
+            description,
+            &existing.topic_color,
+            existing.show_on_directory,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_meeting_type_by_id_full(
+        &mut self,
+        id: i64,
+        slug: &str,
+        title: &str,
+        duration_minutes: i64,
+        location_label: &str,
+        description: &str,
+        topic_color: &str,
+        show_on_directory: bool,
+    ) -> Result<MeetingType, String> {
         let clean_slug = validate_meeting_slug(slug)?;
         let clean_title = title.trim();
         if clean_title.is_empty() {
@@ -1675,6 +1925,8 @@ impl Database {
             location_label.trim()
         };
         let desc = description.trim();
+        let color = sanitize_topic_color(topic_color);
+        let show_dir = if show_on_directory { 1_i64 } else { 0_i64 };
 
         let existing = self
             .get_meeting_type_by_id(id)
@@ -1699,9 +1951,9 @@ impl Database {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         tx.execute(
             "UPDATE meeting_types
-             SET slug = ?1, title = ?2, duration_minutes = ?3, description = ?4, location_label = ?5
-             WHERE id = ?6",
-            params![clean_slug, clean_title, duration, desc, location, id],
+             SET slug = ?1, title = ?2, duration_minutes = ?3, description = ?4, location_label = ?5, topic_color = ?6, show_on_directory = ?7
+             WHERE id = ?8",
+            params![clean_slug, clean_title, duration, desc, location, color, show_dir, id],
         )
         .map_err(|e| e.to_string())?;
 
@@ -1801,7 +2053,7 @@ impl Database {
     pub fn get_meeting_type_by_slug(&self, slug: &str) -> rusqlite::Result<Option<MeetingType>> {
         self.conn
             .query_row(
-                "SELECT id, slug, title, duration_minutes, description, location_label, active
+                "SELECT id, slug, title, duration_minutes, description, location_label, active, topic_color, show_on_directory
                  FROM meeting_types WHERE slug = ?1 AND active = 1",
                 params![slug],
                 |r| {
@@ -1813,6 +2065,8 @@ impl Database {
                         description: r.get(4)?,
                         location_label: r.get(5)?,
                         active: r.get::<_, i64>(6)? != 0,
+                        topic_color: sanitize_topic_color(&r.get::<_, String>(7)?),
+                        show_on_directory: r.get::<_, i64>(8)? != 0,
                     })
                 },
             )
@@ -2576,6 +2830,10 @@ pub fn sanitize_hex_color(raw: &str) -> String {
     sanitize_hex_color_or(raw, "#903F00")
 }
 
+pub fn sanitize_topic_color(raw: &str) -> String {
+    sanitize_hex_color_or(raw, "#F97316")
+}
+
 pub fn sanitize_hex_color_or(raw: &str, fallback: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('#');
     if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -2588,11 +2846,33 @@ pub fn sanitize_hex_color_or(raw: &str, fallback: &str) -> String {
 pub const MAX_WALLPAPER_DATA_URI_LEN: usize = 7_200_000;
 
 pub fn validate_logo_data_uri(raw: &str) -> Result<String, String> {
-    validate_image_data_uri(raw, 380_000, "Logo file", "256 KB")
+    validate_image_data_uri(raw, MAX_WALLPAPER_DATA_URI_LEN, "Logo file", "5 MB")
+}
+
+pub fn logo_asset_url(logo_data_uri: &str) -> Option<String> {
+    let trimmed = logo_data_uri.trim();
+    if trimmed.is_empty() || decode_image_data_uri(trimmed).is_none() {
+        return None;
+    }
+    let hash = sha256_hex(trimmed);
+    Some(format!("/static/logo/{}", &hash[..16]))
+}
+
+pub fn validate_avatar_data_uri(raw: &str) -> Result<String, String> {
+    validate_image_data_uri(raw, MAX_WALLPAPER_DATA_URI_LEN, "Host photo", "5 MB")
 }
 
 pub fn validate_wallpaper_data_uri(raw: &str) -> Result<String, String> {
     validate_image_data_uri(raw, MAX_WALLPAPER_DATA_URI_LEN, "Background image", "5 MB")
+}
+
+pub fn avatar_url_from_hash(hash: &str) -> Option<String> {
+    let trimmed = hash.trim();
+    if trimmed.len() == 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("/static/avatar/{trimmed}"))
+    } else {
+        None
+    }
 }
 
 pub fn wallpaper_url_from_hash(hash: &str) -> Option<String> {

@@ -368,7 +368,7 @@
     });
   });
 
-  // 5. Meeting Type duration quick-select pills
+  // 5. Meeting Type duration quick-select pills & topic color swatches
   document.querySelectorAll("[data-duration-pill]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       var val = btn.getAttribute("data-duration-pill");
@@ -381,6 +381,152 @@
       });
     });
   });
+
+  document.querySelectorAll("[data-topic-swatch]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var hex = btn.getAttribute("data-topic-swatch");
+      var form = btn.closest("form");
+      if (!form || !hex) return;
+      var input = form.querySelector('input[name="topic_color"]');
+      if (input) input.value = hex;
+      form.querySelectorAll("[data-topic-swatch]").forEach(function (p) {
+        p.classList.toggle("active", p === btn);
+      });
+    });
+  });
+
+  // 5b. Public Directory (/): attach detected guest timezone to topic cards for zero-delay drill-down
+  var topicCards = document.querySelectorAll("[data-topic-card]");
+  if (topicCards.length > 0) {
+    try {
+      var dirParams = new URLSearchParams(window.location.search);
+      var detectedTz =
+        dirParams.get("tz") || Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (detectedTz) {
+        topicCards.forEach(function (card) {
+          var rawHref = card.getAttribute("href") || "";
+          if (!rawHref || rawHref.indexOf("tz=") !== -1) return;
+          var sep = rawHref.indexOf("?") === -1 ? "?" : "&";
+          card.setAttribute("href", rawHref + sep + "tz=" + encodeURIComponent(detectedTz));
+        });
+      }
+    } catch (_) {}
+  }
+
+  // 5c. Shared image compression helpers (up to 5 MB -> crisp 256x256 WebP/JPEG)
+  function formatBytesLabel(bytes) {
+    if (bytes >= 1048576) {
+      return (bytes / 1048576).toFixed(2) + " MB";
+    }
+    return Math.max(0.1, bytes / 1024).toFixed(1) + " KB";
+  }
+
+  function estimateDataUriBytes(uri) {
+    var comma = uri.indexOf(",");
+    if (comma < 0) return 0;
+    return Math.max(100, Math.round((uri.length - comma - 1) * 0.75));
+  }
+
+  function compressAvatarImage(file, onDone, onErr) {
+    var isSvg = file.type === "image/svg+xml" || /\.svg$/i.test(file.name || "");
+    if (isSvg && file.size <= 131072) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        var uri = String(reader.result || "");
+        onDone({ uri: uri, outBytes: file.size, dim: 0 });
+      };
+      reader.onerror = function () {
+        onErr("Could not read SVG file.");
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+
+    var objectUrl = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = function () {
+      try {
+        var w = img.naturalWidth || img.width || 0;
+        var h = img.naturalHeight || img.height || 0;
+        var srcSide = Math.min(w, h);
+        if (srcSide <= 0) {
+          URL.revokeObjectURL(objectUrl);
+          onErr("Could not decode image file. Please try another PNG, JPG, or WebP.");
+          return;
+        }
+        var sx = Math.floor((w - srcSide) / 2);
+        var sy = Math.floor((h - srcSide) / 2);
+        var targetSide = Math.min(256, srcSide);
+
+        var curCanvas = document.createElement("canvas");
+        var curSide = srcSide > targetSide * 2 ? Math.max(targetSide, Math.floor(srcSide / 2)) : targetSide;
+        curCanvas.width = curSide;
+        curCanvas.height = curSide;
+        var curCtx = curCanvas.getContext("2d");
+        curCtx.imageSmoothingEnabled = true;
+        curCtx.imageSmoothingQuality = "high";
+        curCtx.drawImage(img, sx, sy, srcSide, srcSide, 0, 0, curSide, curSide);
+
+        while (curSide > targetSide) {
+          var nextSide = curSide > targetSide * 2 ? Math.floor(curSide / 2) : targetSide;
+          var nextCanvas = document.createElement("canvas");
+          nextCanvas.width = nextSide;
+          nextCanvas.height = nextSide;
+          var nextCtx = nextCanvas.getContext("2d");
+          nextCtx.imageSmoothingEnabled = true;
+          nextCtx.imageSmoothingQuality = "high";
+          nextCtx.drawImage(curCanvas, 0, 0, curSide, curSide, 0, 0, nextSide, nextSide);
+          curCanvas = nextCanvas;
+          curCtx = nextCtx;
+          curSide = nextSide;
+        }
+
+        URL.revokeObjectURL(objectUrl);
+
+        var uri = curCanvas.toDataURL("image/webp", 0.86);
+        var encodedFormat = "webp";
+        if (uri.indexOf("data:image/webp;base64,") !== 0) {
+          var isOpaque = true;
+          try {
+            var pixels = curCtx.getImageData(0, 0, targetSide, targetSide).data;
+            for (var i = 3; i < pixels.length; i += 4) {
+              if (pixels[i] < 255) {
+                isOpaque = false;
+                break;
+              }
+            }
+          } catch (_) {
+            isOpaque = /jpe?g/i.test(file.type || file.name || "");
+          }
+          if (isOpaque) {
+            uri = curCanvas.toDataURL("image/jpeg", 0.86);
+            encodedFormat = "jpeg";
+          } else {
+            uri = curCanvas.toDataURL("image/png");
+            encodedFormat = "png";
+          }
+        }
+
+        if (uri.length > 110000 && (encodedFormat === "webp" || encodedFormat === "jpeg")) {
+          uri = curCanvas.toDataURL("image/" + encodedFormat, 0.72);
+        }
+
+        onDone({
+          uri: uri,
+          outBytes: estimateDataUriBytes(uri),
+          dim: targetSide,
+        });
+      } catch (_) {
+        URL.revokeObjectURL(objectUrl);
+        onErr("Failed to optimize image. Please try a PNG, JPG, or WebP file.");
+      }
+    };
+    img.onerror = function () {
+      URL.revokeObjectURL(objectUrl);
+      onErr("Could not decode image file. Please choose a valid PNG, JPG, WebP, or SVG.");
+    };
+    img.src = objectUrl;
+  }
 
   // 6. Option C Pipeline Stage Drawers, Sync Subtabs & Segmented Schedule Workspace
   var activeStageKey = "";
@@ -470,9 +616,21 @@
     });
   }
 
-  // 7. Admin Appearance v2: Live Guest Preview, Secondary Color Harmony, Background Patterns & Wallpaper
+  // 7. Admin Appearance v3: Public Home Page (/) + Live Guest Preview + Secondary Color & Wallpaper
   var pvRoot = document.getElementById("appearance-preview-root");
   if (pvRoot) {
+    var hostNameInput = document.getElementById("host-name-input");
+    var hostHeadlineInput = document.getElementById("host-headline-input");
+    var welcomeMsgInput = document.getElementById("welcome-message-input");
+    var avatarFileInput = document.getElementById("avatar-file-input");
+    var avatarDataUriInput = document.getElementById("avatar-data-uri-input");
+    var avatarFilenameInput = document.getElementById("avatar-filename-input");
+    var clearAvatarInput = document.getElementById("clear-avatar-input");
+    var avatarThumbImg = document.getElementById("avatar-thumb-img");
+    var avatarThumbInitial = document.getElementById("avatar-thumb-initial");
+    var avatarFileStatus = document.getElementById("avatar-file-status");
+    var avatarRemoveBtn = document.getElementById("avatar-remove-btn");
+    var avatarUploadErr = document.getElementById("avatar-upload-error");
     var accentPicker = document.getElementById("accent-color-picker");
     var accentHex = document.getElementById("accent-hex-input");
     var secPicker = document.getElementById("secondary-color-picker");
@@ -503,6 +661,9 @@
     var logoUploadErr = document.getElementById("logo-upload-error");
     var monoPreviewCode = document.getElementById("monogram-preview-code");
     var pvThemeBadge = document.getElementById("preview-theme-badge");
+    var pvChromeUrl = document.getElementById("preview-chrome-url");
+    var pvOpenLink = document.getElementById("preview-open-link");
+    var currentPreviewPage = pvRoot.getAttribute("data-initial-page") || "directory";
     var unsavedBar = document.getElementById("appearance-unsaved-bar");
     var discardBtn = document.getElementById("appearance-discard-btn");
     var previewSaveBadge = document.getElementById("preview-save-badge");
@@ -510,6 +671,10 @@
     var appearanceForm = document.getElementById("appearance-form");
     var resetForm = document.getElementById("reset-appearance-form");
 
+    var currentAvatarUri =
+      pvRoot.getAttribute("data-has-avatar") === "1"
+        ? pvRoot.getAttribute("data-avatar-uri") || ""
+        : "";
     var currentLogoUri =
       pvRoot.getAttribute("data-has-logo") === "1"
         ? pvRoot.getAttribute("data-logo-uri") || ""
@@ -524,6 +689,12 @@
     var isSubmitting = false;
 
     var initialState = {
+      rootMode: pvRoot.getAttribute("data-initial-root-mode") || "directory",
+      hostName: hostNameInput ? hostNameInput.value : hostFallback,
+      hostHeadline: hostHeadlineInput ? hostHeadlineInput.value : "",
+      welcomeMessage: welcomeMsgInput ? welcomeMsgInput.value : "",
+      avatarUri: currentAvatarUri,
+      avatarFilename: avatarFilenameInput ? avatarFilenameInput.value : "",
       theme: pvRoot.getAttribute("data-initial-theme") || "editorial",
       tone: pvRoot.getAttribute("data-initial-tone") || "warm",
       corners: pvRoot.getAttribute("data-initial-corners") || "rounded",
@@ -542,6 +713,10 @@
     };
 
     function isAppearanceDirty() {
+      var rootMode = getCheckedVal("root_mode", "directory");
+      var hName = hostNameInput ? hostNameInput.value : initialState.hostName;
+      var hHead = hostHeadlineInput ? hostHeadlineInput.value : "";
+      var hWelcome = welcomeMsgInput ? welcomeMsgInput.value : "";
       var theme = getCheckedVal("layout_theme", "editorial");
       var tone = getCheckedVal("surface_tone", "warm");
       var corners = getCheckedVal("corner_style", "rounded");
@@ -553,6 +728,11 @@
       var mono = monoCb ? monoCb.checked : true;
       var hide = hidePowCb ? hidePowCb.checked : false;
 
+      if (rootMode !== initialState.rootMode) return true;
+      if (hName !== initialState.hostName) return true;
+      if (hHead !== initialState.hostHeadline) return true;
+      if (hWelcome !== initialState.welcomeMessage) return true;
+      if (currentAvatarUri !== initialState.avatarUri) return true;
       if (theme !== initialState.theme) return true;
       if (tone !== initialState.tone) return true;
       if (corners !== initialState.corners) return true;
@@ -865,18 +1045,80 @@
       applyPreviewBackground(toneKey, tone, rgb, secRgb);
 
       pvRoot.querySelectorAll("[data-pv-layout]").forEach(function (el) {
-        el.style.display =
-          el.getAttribute("data-pv-layout") === theme ? "flex" : "none";
-        if (
-          el.getAttribute("data-pv-layout") === "sidebar" &&
-          theme === "sidebar"
-        ) {
+        var layoutMatch = el.getAttribute("data-pv-layout") === theme;
+        var kind = el.getAttribute("data-pv-kind") || "booking";
+        var show = layoutMatch && kind === currentPreviewPage;
+        if (!show) {
+          el.style.display = "none";
+        } else if (theme === "sidebar") {
           el.style.display = "grid";
+        } else {
+          el.style.display = "flex";
         }
       });
       if (pvThemeBadge) {
         pvThemeBadge.textContent = THEME_LABELS[theme] || "Editorial Split";
       }
+      if (pvChromeUrl) {
+        var dom = pvChromeUrl.getAttribute("data-domain") || "";
+        var slg = pvChromeUrl.getAttribute("data-slug") || "30m";
+        pvChromeUrl.textContent =
+          currentPreviewPage === "directory" ? dom + "/" : dom + "/" + slg;
+      }
+      if (pvOpenLink) {
+        var slugAttr = pvChromeUrl ? pvChromeUrl.getAttribute("data-slug") || "30m" : "30m";
+        if (currentPreviewPage === "directory") {
+          pvOpenLink.setAttribute("href", "/");
+          pvOpenLink.textContent = "/ \u2197";
+        } else {
+          pvOpenLink.setAttribute("href", "/" + slugAttr);
+          pvOpenLink.textContent = "/" + slugAttr + " \u2197";
+        }
+      }
+      document.querySelectorAll("[data-pv-page]").forEach(function (btn) {
+        btn.classList.toggle(
+          "active",
+          btn.getAttribute("data-pv-page") === currentPreviewPage
+        );
+      });
+
+      var displayHost =
+        hostNameInput && hostNameInput.value.trim()
+          ? hostNameInput.value.trim()
+          : hostFallback;
+      var displayInitial = displayHost.charAt(0).toUpperCase() || "A";
+      var displayHeadline = hostHeadlineInput ? hostHeadlineInput.value.trim() : "";
+      var displayWelcome = welcomeMsgInput ? welcomeMsgInput.value.trim() : "";
+      if (avatarThumbInitial && !currentAvatarUri) {
+        avatarThumbInitial.textContent = displayInitial;
+      }
+
+      pvRoot.querySelectorAll(".pv-host-name").forEach(function (el) {
+        el.textContent = displayHost;
+      });
+      pvRoot.querySelectorAll(".pv-host-headline").forEach(function (el) {
+        el.textContent = displayHeadline;
+        el.style.display = displayHeadline ? "" : "none";
+      });
+      pvRoot.querySelectorAll(".pv-welcome-text").forEach(function (el) {
+        el.textContent = displayWelcome;
+        el.style.display = displayWelcome ? "" : "none";
+      });
+      pvRoot.querySelectorAll(".pv-avatar-slot").forEach(function (slot) {
+        slot.innerHTML = "";
+        if (currentAvatarUri) {
+          var aImg = document.createElement("img");
+          aImg.className = "pv-dir-avatar-img";
+          aImg.src = currentAvatarUri;
+          aImg.alt = displayHost;
+          slot.appendChild(aImg);
+        } else {
+          var aSpan = document.createElement("span");
+          aSpan.className = "pv-dir-avatar";
+          aSpan.textContent = displayInitial;
+          slot.appendChild(aSpan);
+        }
+      });
 
       var bName =
         brandInput && brandInput.value.trim()
@@ -928,6 +1170,99 @@
         });
 
       updateDirtyUi();
+    }
+
+    document.querySelectorAll("[data-pv-page]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var nextPage = btn.getAttribute("data-pv-page");
+        if (nextPage === "directory" || nextPage === "booking") {
+          currentPreviewPage = nextPage;
+          syncPreview();
+        }
+      });
+    });
+
+    document.querySelectorAll('input[name="root_mode"]').forEach(function (el) {
+      el.addEventListener("change", function () {
+        currentPreviewPage = el.value === "redirect" ? "booking" : "directory";
+        syncPreview();
+      });
+    });
+
+    if (hostNameInput) hostNameInput.addEventListener("input", syncPreview);
+    if (hostHeadlineInput) hostHeadlineInput.addEventListener("input", syncPreview);
+    if (welcomeMsgInput) welcomeMsgInput.addEventListener("input", syncPreview);
+
+    if (avatarFileInput) {
+      avatarFileInput.addEventListener("change", function () {
+        var file = avatarFileInput.files && avatarFileInput.files[0];
+        if (!file) return;
+        if (avatarUploadErr) avatarUploadErr.style.display = "none";
+        if (file.size > 5242880) {
+          if (avatarUploadErr) {
+            avatarUploadErr.textContent =
+              "Host photo exceeds 5 MB limit. Please choose a PNG, JPG, WebP, or SVG under 5 MB.";
+            avatarUploadErr.style.display = "block";
+          }
+          avatarFileInput.value = "";
+          return;
+        }
+        if (avatarFileStatus) avatarFileStatus.textContent = "Optimizing photo...";
+        compressAvatarImage(
+          file,
+          function (result) {
+            var outLabel = formatBytesLabel(result.outBytes);
+            var label =
+              result.outBytes < file.size * 0.85
+                ? file.name + " · " + formatBytesLabel(file.size) + " \u2192 " + outLabel
+                : file.name + " · " + outLabel;
+            currentAvatarUri = result.uri;
+            if (avatarDataUriInput) avatarDataUriInput.value = result.uri;
+            if (avatarFilenameInput) avatarFilenameInput.value = label;
+            if (clearAvatarInput) clearAvatarInput.value = "0";
+            if (avatarThumbImg) {
+              avatarThumbImg.src = result.uri;
+              avatarThumbImg.style.display = "block";
+            }
+            if (avatarThumbInitial) avatarThumbInitial.style.display = "none";
+            if (avatarFileStatus) avatarFileStatus.textContent = label;
+            if (avatarRemoveBtn) avatarRemoveBtn.style.display = "";
+            syncPreview();
+          },
+          function (errMsg) {
+            if (avatarUploadErr) {
+              avatarUploadErr.textContent = errMsg;
+              avatarUploadErr.style.display = "block";
+            }
+            avatarFileInput.value = "";
+            if (avatarFileStatus) {
+              avatarFileStatus.textContent = currentAvatarUri
+                ? initialState.avatarFilename || "Photo uploaded"
+                : "Shown at top of your directory and booking pages.";
+            }
+          }
+        );
+      });
+    }
+
+    if (avatarRemoveBtn) {
+      avatarRemoveBtn.addEventListener("click", function () {
+        currentAvatarUri = "";
+        if (avatarDataUriInput) avatarDataUriInput.value = "";
+        if (avatarFilenameInput) avatarFilenameInput.value = "";
+        if (clearAvatarInput) clearAvatarInput.value = "1";
+        if (avatarFileInput) avatarFileInput.value = "";
+        if (avatarThumbImg) {
+          avatarThumbImg.src = "";
+          avatarThumbImg.style.display = "none";
+        }
+        if (avatarThumbInitial) avatarThumbInitial.style.display = "inline-flex";
+        if (avatarFileStatus) {
+          avatarFileStatus.textContent = "Shown at top of your directory and booking pages.";
+        }
+        avatarRemoveBtn.style.display = "none";
+        syncPreview();
+      });
     }
 
     document
@@ -1068,39 +1403,154 @@
     if (monoCb) monoCb.addEventListener("change", syncPreview);
     if (hidePowCb) hidePowCb.addEventListener("change", syncPreview);
 
+    function compressLogoImage(file, onDone, onErr) {
+      var isSvg = file.type === "image/svg+xml" || /\.svg$/i.test(file.name || "");
+      if (isSvg && file.size <= 262144) {
+        var reader = new FileReader();
+        reader.onload = function () {
+          onDone({ uri: String(reader.result || ""), outBytes: file.size });
+        };
+        reader.onerror = function () {
+          onErr("Could not read SVG logo file.");
+        };
+        reader.readAsDataURL(file);
+        return;
+      }
+
+      var objectUrl = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var w = img.naturalWidth || img.width || 0;
+          var h = img.naturalHeight || img.height || 0;
+          if (w <= 0 || h <= 0) {
+            URL.revokeObjectURL(objectUrl);
+            onErr("Could not decode logo image. Please try another SVG, PNG, WebP, or JPG.");
+            return;
+          }
+          var maxDim = 256;
+          var scale = Math.min(1, maxDim / Math.max(w, h));
+          var targetW = Math.max(1, Math.round(w * scale));
+          var targetH = Math.max(1, Math.round(h * scale));
+
+          var curW = w > targetW * 2 ? Math.max(targetW, Math.floor(w / 2)) : targetW;
+          var curH = h > targetH * 2 ? Math.max(targetH, Math.floor(h / 2)) : targetH;
+          var curCanvas = document.createElement("canvas");
+          curCanvas.width = curW;
+          curCanvas.height = curH;
+          var curCtx = curCanvas.getContext("2d");
+          curCtx.imageSmoothingEnabled = true;
+          curCtx.imageSmoothingQuality = "high";
+          curCtx.drawImage(img, 0, 0, w, h, 0, 0, curW, curH);
+
+          while (curW > targetW || curH > targetH) {
+            var nextW = curW > targetW * 2 ? Math.floor(curW / 2) : targetW;
+            var nextH = curH > targetH * 2 ? Math.floor(curH / 2) : targetH;
+            var nextCanvas = document.createElement("canvas");
+            nextCanvas.width = nextW;
+            nextCanvas.height = nextH;
+            var nextCtx = nextCanvas.getContext("2d");
+            nextCtx.imageSmoothingEnabled = true;
+            nextCtx.imageSmoothingQuality = "high";
+            nextCtx.drawImage(curCanvas, 0, 0, curW, curH, 0, 0, nextW, nextH);
+            curCanvas = nextCanvas;
+            curCtx = nextCtx;
+            curW = nextW;
+            curH = nextH;
+          }
+
+          URL.revokeObjectURL(objectUrl);
+
+          var uri = curCanvas.toDataURL("image/webp", 0.88);
+          var encodedFormat = "webp";
+          if (uri.indexOf("data:image/webp;base64,") !== 0) {
+            var isOpaque = true;
+            try {
+              var pixels = curCtx.getImageData(0, 0, targetW, targetH).data;
+              for (var i = 3; i < pixels.length; i += 4) {
+                if (pixels[i] < 255) {
+                  isOpaque = false;
+                  break;
+                }
+              }
+            } catch (_) {
+              isOpaque = /jpe?g/i.test(file.type || file.name || "");
+            }
+            if (isOpaque) {
+              uri = curCanvas.toDataURL("image/jpeg", 0.88);
+              encodedFormat = "jpeg";
+            } else {
+              uri = curCanvas.toDataURL("image/png");
+              encodedFormat = "png";
+            }
+          }
+
+          if (uri.length > 110000 && (encodedFormat === "webp" || encodedFormat === "jpeg")) {
+            uri = curCanvas.toDataURL("image/" + encodedFormat, 0.74);
+          }
+
+          onDone({ uri: uri, outBytes: estimateDataUriBytes(uri) });
+        } catch (_) {
+          URL.revokeObjectURL(objectUrl);
+          onErr("Failed to optimize logo image. Please try another SVG, PNG, WebP, or JPG.");
+        }
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(objectUrl);
+        onErr("Could not decode logo image. Please choose a valid SVG, PNG, WebP, or JPG.");
+      };
+      img.src = objectUrl;
+    }
+
     if (logoFileInput) {
       logoFileInput.addEventListener("change", function () {
         var file = logoFileInput.files && logoFileInput.files[0];
         if (!file) return;
         if (logoUploadErr) logoUploadErr.style.display = "none";
-        if (file.size > 262144) {
+        if (file.size > 5242880) {
           if (logoUploadErr) {
             logoUploadErr.textContent =
-              "Logo file exceeds 256 KB limit. Please choose a smaller SVG or PNG.";
+              "Logo file exceeds 5 MB limit. Please choose an SVG, PNG, WebP, or JPG under 5 MB.";
             logoUploadErr.style.display = "block";
           }
           logoFileInput.value = "";
           return;
         }
-        var reader = new FileReader();
-        reader.onload = function () {
-          var uri = String(reader.result || "");
-          var kb = Math.max(0.1, file.size / 1024).toFixed(1);
-          var label = file.name + " · " + kb + " KB";
-          currentLogoUri = uri;
-          if (logoDataUriInput) logoDataUriInput.value = uri;
-          if (logoFilenameInput) logoFilenameInput.value = label;
-          if (clearLogoInput) clearLogoInput.value = "0";
-          if (logoThumbImg) {
-            logoThumbImg.src = uri;
-            logoThumbImg.style.display = "block";
+        if (logoFileStatus) logoFileStatus.textContent = "Optimizing logo...";
+        compressLogoImage(
+          file,
+          function (result) {
+            var outLabel = formatBytesLabel(result.outBytes);
+            var label =
+              result.outBytes < file.size * 0.85
+                ? file.name + " · " + formatBytesLabel(file.size) + " \u2192 " + outLabel
+                : file.name + " · " + outLabel;
+            currentLogoUri = result.uri;
+            if (logoDataUriInput) logoDataUriInput.value = result.uri;
+            if (logoFilenameInput) logoFilenameInput.value = label;
+            if (clearLogoInput) clearLogoInput.value = "0";
+            if (logoThumbImg) {
+              logoThumbImg.src = result.uri;
+              logoThumbImg.style.display = "block";
+            }
+            if (logoThumbMono) logoThumbMono.style.display = "none";
+            if (logoFileStatus) logoFileStatus.textContent = label;
+            if (logoRemoveBtn) logoRemoveBtn.style.display = "";
+            syncPreview();
+          },
+          function (errMsg) {
+            if (logoUploadErr) {
+              logoUploadErr.textContent = errMsg;
+              logoUploadErr.style.display = "block";
+            }
+            logoFileInput.value = "";
+            if (logoFileStatus) {
+              logoFileStatus.textContent = currentLogoUri
+                ? initialState.logoFilename || "Custom logo uploaded"
+                : "No custom logo uploaded";
+            }
           }
-          if (logoThumbMono) logoThumbMono.style.display = "none";
-          if (logoFileStatus) logoFileStatus.textContent = label;
-          if (logoRemoveBtn) logoRemoveBtn.style.display = "";
-          syncPreview();
-        };
-        reader.readAsDataURL(file);
+        );
       });
     }
 
@@ -1124,6 +1574,31 @@
 
     if (discardBtn) {
       discardBtn.addEventListener("click", function () {
+        setRadioVal("root_mode", initialState.rootMode);
+        currentPreviewPage = initialState.rootMode === "redirect" ? "booking" : "directory";
+        if (hostNameInput) hostNameInput.value = initialState.hostName;
+        if (hostHeadlineInput) hostHeadlineInput.value = initialState.hostHeadline;
+        if (welcomeMsgInput) welcomeMsgInput.value = initialState.welcomeMessage;
+
+        currentAvatarUri = initialState.avatarUri;
+        if (avatarDataUriInput) avatarDataUriInput.value = "";
+        if (avatarFilenameInput) avatarFilenameInput.value = initialState.avatarFilename;
+        if (clearAvatarInput) clearAvatarInput.value = "0";
+        if (avatarFileInput) avatarFileInput.value = "";
+        if (avatarThumbImg) {
+          avatarThumbImg.src = currentAvatarUri;
+          avatarThumbImg.style.display = currentAvatarUri ? "block" : "none";
+        }
+        if (avatarThumbInitial) {
+          avatarThumbInitial.style.display = currentAvatarUri ? "none" : "inline-flex";
+        }
+        if (avatarFileStatus) {
+          avatarFileStatus.textContent = currentAvatarUri
+            ? initialState.avatarFilename || "Photo uploaded"
+            : "Shown at top of your directory and booking pages.";
+        }
+        if (avatarRemoveBtn) avatarRemoveBtn.style.display = currentAvatarUri ? "" : "none";
+
         setRadioVal("layout_theme", initialState.theme);
         setRadioVal("surface_tone", initialState.tone);
         setRadioVal("corner_style", initialState.corners);

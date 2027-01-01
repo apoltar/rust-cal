@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod db;
+pub mod favicon;
 pub mod ics;
 pub mod mcp;
 pub mod outbound;
@@ -23,6 +24,7 @@ pub struct AppState {
     pub last_external_sync: Arc<Mutex<Option<Instant>>>,
     pub external_sync_in_flight: Arc<AtomicBool>,
     pub wallpaper_cache: Arc<Mutex<Option<(String, &'static str, Arc<[u8]>)>>>,
+    pub avatar_cache: Arc<Mutex<Option<(String, &'static str, Arc<[u8]>)>>>,
 }
 
 impl AppState {
@@ -34,6 +36,7 @@ impl AppState {
             last_external_sync: Arc::new(Mutex::new(None)),
             external_sync_in_flight: Arc::new(AtomicBool::new(false)),
             wallpaper_cache: Arc::new(Mutex::new(None)),
+            avatar_cache: Arc::new(Mutex::new(None)),
         }
     }
 }

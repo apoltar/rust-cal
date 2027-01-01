@@ -4,6 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Appearance &amp; Theme Customization — RustCal</title>
+  <link rel="icon" type="image/svg+xml" href="/static/{{ asset_v }}/favicon.svg">
+  <link rel="alternate icon" href="/favicon.ico" sizes="32x32">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/{{ asset_v }}/app.css">
 </head>
 <body class="page-shell">
@@ -32,6 +35,9 @@
     <div class="appearance-grid">
       <!-- Left Column: Customization Controls -->
       <form id="appearance-form" method="post" action="/admin/appearance" class="appearance-controls">
+        <input type="hidden" id="avatar-data-uri-input" name="avatar_data_uri" value="">
+        <input type="hidden" id="avatar-filename-input" name="avatar_filename" value="{{ avatar_filename }}">
+        <input type="hidden" id="clear-avatar-input" name="clear_avatar" value="0">
         <input type="hidden" id="logo-data-uri-input" name="logo_data_uri" value="">
         <input type="hidden" id="logo-filename-input" name="logo_filename" value="{{ logo_filename }}">
         <input type="hidden" id="clear-logo-input" name="clear_logo" value="0">
@@ -40,11 +46,104 @@
         <input type="hidden" id="bg-filename-input" name="bg_image_filename" value="{{ bg_image_filename }}">
         <input type="hidden" id="clear-bg-input" name="clear_bg_image" value="0">
 
-        <!-- 1. Brand Identity & Custom Logo -->
+        <!-- 1. Public Home Page (/) (Moved from Bookings & Links per Stitch AdminAppearanceV3) -->
+        <section class="card" style="margin-bottom: 0;" aria-label="Public home page settings">
+          <div class="card-header stitch-card-head">
+            <div style="min-width: 0;">
+              <h1 class="card-title" style="margin: 0 0 2px;">Public Home Page (<span class="mono">/</span>)</h1>
+              <p class="card-subtitle">Control what visitors see when they open your main link.</p>
+            </div>
+            <a class="btn btn-xs btn-tonal" href="/" target="_blank" rel="noopener">Preview / &#8599;</a>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 14px;">
+            <div>
+              <div class="field-label-strong">Root Page Behavior</div>
+              <div class="root-mode-grid-2" role="radiogroup" aria-label="Root page behavior">
+                <label class="root-mode-choice">
+                  <input type="radio" name="root_mode" value="directory" {% if is_root_directory %}checked{% endif %}>
+                  <div class="root-mode-card">
+                    <div>
+                      <div class="root-mode-title">Show Meeting Directory on /</div>
+                      <div class="root-mode-sub">Visitors choose from your public topics.</div>
+                    </div>
+                    <span class="root-radio-dot" aria-hidden="true"></span>
+                  </div>
+                </label>
+
+                <label class="root-mode-choice">
+                  <input type="radio" name="root_mode" value="redirect" {% if !is_root_directory %}checked{% endif %}>
+                  <div class="root-mode-card">
+                    <div>
+                      <div class="root-mode-title">Redirect / to Default Link</div>
+                      <div class="root-mode-sub">Send visitors straight to /{{ sample_slug }}.</div>
+                    </div>
+                    <span class="root-radio-dot" aria-hidden="true"></span>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div class="host-photo-bar">
+              <div style="display: flex; align-items: center; gap: 12px; min-width: 0;">
+                <div class="avatar-thumb-lg">
+                  {% if has_avatar %}
+                  <img id="avatar-thumb-img" src="{{ avatar_url }}" alt="{{ host_name }}">
+                  <span id="avatar-thumb-initial" class="avatar-lg-fallback" style="display: none;">{{ host_initial }}</span>
+                  {% else %}
+                  <img id="avatar-thumb-img" src="" alt="{{ host_name }}" style="display: none;">
+                  <span id="avatar-thumb-initial" class="avatar-lg-fallback">{{ host_initial }}</span>
+                  {% endif %}
+                </div>
+                <div style="min-width: 0;">
+                  <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                    <span style="font-size: 13px; font-weight: 500; color: var(--on-bg);">Host Photo</span>
+                    <span class="badge mono" style="font-size: 10px; padding: 1px 6px;">Max 5 MB</span>
+                  </div>
+                  <div id="avatar-file-status" style="font-size: 12px; color: var(--on-surface-variant); line-height: 1.35; word-break: break-word;">
+                    {% if has_avatar %}
+                      {% if !avatar_filename.is_empty() %}{{ avatar_filename }}{% else %}Photo uploaded{% endif %}
+                    {% else %}
+                      Shown at top of your directory and booking pages.
+                    {% endif %}
+                  </div>
+                </div>
+              </div>
+
+              <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+                <label class="btn btn-sm" style="cursor: pointer;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+                  <span>Upload Photo</span>
+                  <input id="avatar-file-input" type="file" accept=".svg,.png,.webp,.jpg,.jpeg,image/svg+xml,image/png,image/webp,image/jpeg" style="display: none;">
+                </label>
+                <button type="button" id="avatar-remove-btn" class="btn btn-xs btn-danger"{% if !has_avatar %} style="display: none;"{% endif %}>Remove</button>
+              </div>
+            </div>
+            <div id="avatar-upload-error" class="banner banner-error" style="display: none; margin: 0;"></div>
+
+            <div class="grid-2" style="gap: 10px;">
+              <div class="field" style="margin: 0;">
+                <label for="host-name-input" class="field-label-strong" style="margin-bottom: 0;">Your Name</label>
+                <input id="host-name-input" name="host_name" type="text" required value="{{ host_name }}" placeholder="Claire Bennett">
+              </div>
+              <div class="field" style="margin: 0;">
+                <label for="host-headline-input" class="field-label-strong" style="margin-bottom: 0;">Display Headline</label>
+                <input id="host-headline-input" name="host_headline" type="text" value="{{ host_headline }}" placeholder="Executive Coach &amp; Product Advisor">
+              </div>
+            </div>
+
+            <div class="field" style="margin: 0;">
+              <label for="welcome-message-input" class="field-label-strong" style="margin-bottom: 0;">Welcome Message</label>
+              <textarea id="welcome-message-input" name="welcome_message" rows="2" placeholder="Select a session below to find a time that works for us both.">{{ welcome_message }}</textarea>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Brand Identity & Custom Logo -->
         <section class="card" style="margin-bottom: 0;">
           <div class="card-header" style="margin-bottom: 14px;">
-            <h1 class="card-title" style="margin: 0;">Brand Identity &amp; Custom Logo</h1>
-            <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">Max 256 KB</span>
+            <h2 class="card-title" style="margin: 0;">Brand Identity &amp; Custom Logo</h2>
+            <span class="mono" style="font-size: 12px; color: var(--on-surface-variant);">Max 5 MB</span>
           </div>
 
           <div class="logo-upload-row">
@@ -309,7 +408,11 @@
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
             <span id="preview-status-dot" class="dot-green"></span>
             <strong style="font-family: var(--font-display); font-size: 15px;">Live Guest Preview</strong>
-            <a class="slug-pill" href="/{{ sample_slug }}" target="_blank" rel="noopener">/{{ sample_slug }} &#8599;</a>
+            <div class="pv-mode-switch" role="group" aria-label="Preview page">
+              <button type="button" class="pv-mode-btn{% if is_root_directory %} active{% endif %}" data-pv-page="directory">Directory /</button>
+              <button type="button" class="pv-mode-btn{% if !is_root_directory %} active{% endif %}" data-pv-page="booking">Booking /{{ sample_slug }}</button>
+            </div>
+            <a id="preview-open-link" class="slug-pill" href="{% if is_root_directory %}/{% else %}/{{ sample_slug }}{% endif %}" target="_blank" rel="noopener">{% if is_root_directory %}/{% else %}/{{ sample_slug }}{% endif %} &#8599;</a>
           </div>
           <div style="display: flex; align-items: center; gap: 8px;">
             <span id="preview-save-badge" class="badge badge-success">Saved &amp; Live</span>
@@ -324,7 +427,7 @@
               <span class="chrome-dot"></span>
               <span class="chrome-dot"></span>
             </div>
-            <span class="chrome-url mono">{{ public_domain }}/{{ sample_slug }}</span>
+            <span id="preview-chrome-url" class="chrome-url mono" data-domain="{{ public_domain }}" data-slug="{{ sample_slug }}">{{ public_domain }}{% if is_root_directory %}/{% else %}/{{ sample_slug }}{% endif %}</span>
             <span id="preview-theme-badge" class="mono" style="font-size: 11px; color: var(--on-surface-variant);">{{ layout_theme_label }}</span>
           </div>
 
@@ -332,6 +435,10 @@
           <div
             id="appearance-preview-root"
             class="preview-stage"
+            data-initial-page="{% if is_root_directory %}directory{% else %}booking{% endif %}"
+            data-initial-root-mode="{% if is_root_directory %}directory{% else %}redirect{% endif %}"
+            data-has-avatar="{% if has_avatar %}1{% else %}0{% endif %}"
+            data-avatar-uri="{{ avatar_url }}"
             data-initial-theme="{{ layout_theme }}"
             data-initial-tone="{{ surface_tone }}"
             data-initial-corners="{{ corner_style }}"
@@ -346,8 +453,8 @@
             data-has-logo="{% if has_custom_logo %}1{% else %}0{% endif %}"
             data-logo-uri="{{ logo_data_uri }}"
           >
-            <!-- Miniature Preview A: Editorial Split -->
-            <div class="pv-layout pv-editorial pv-bg-target" data-pv-layout="editorial" style="{% if !is_editorial %}display: none;{% endif %}">
+            <!-- Miniature Preview A: Editorial Split (Booking) -->
+            <div class="pv-layout pv-editorial pv-bg-target" data-pv-layout="editorial" data-pv-kind="booking" style="display: none;">
               <div class="pv-topbar">
                 <div class="pv-brand">
                   <span class="pv-logo-slot"></span>
@@ -358,8 +465,8 @@
               <div class="pv-ed-card">
                 <div class="pv-ed-col">
                   <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 8px;">
-                    <span class="pv-avatar">{{ host_initial }}</span>
-                    <span style="font-size: 11px; font-weight: 600;">{{ host_name }}</span>
+                    <span class="pv-avatar-slot pv-avatar-sm"></span>
+                    <span class="pv-host-name" style="font-size: 11px; font-weight: 600;">{{ host_name }}</span>
                   </div>
                   <div class="pv-title">{{ sample_title }}</div>
                   <div class="pv-pills-row">
@@ -388,8 +495,8 @@
               <div class="pv-footer" data-pv-footer>Powered by RustCal</div>
             </div>
 
-            <!-- Miniature Preview B: Minimal Centered -->
-            <div class="pv-layout pv-centered pv-bg-target" data-pv-layout="centered" style="{% if !is_centered %}display: none;{% endif %}">
+            <!-- Miniature Preview B: Minimal Centered (Booking) -->
+            <div class="pv-layout pv-centered pv-bg-target" data-pv-layout="centered" data-pv-kind="booking" style="display: none;">
               <div class="pv-center-head">
                 <span class="pv-logo-slot pv-logo-lg"></span>
                 <span class="pv-brand-name mono" style="font-size: 11px; opacity: 0.75;">{{ brand_preview_name }}</span>
@@ -423,8 +530,8 @@
               <div class="pv-footer" data-pv-footer>Powered by RustCal</div>
             </div>
 
-            <!-- Miniature Preview C: Studio Sidebar -->
-            <div class="pv-layout pv-sidebar" data-pv-layout="sidebar" style="{% if !is_sidebar %}display: none;{% endif %}">
+            <!-- Miniature Preview C: Studio Sidebar (Booking) -->
+            <div class="pv-layout pv-sidebar" data-pv-layout="sidebar" data-pv-kind="booking" style="display: none;">
               <div class="pv-side-pane">
                 <div>
                   <div class="pv-brand" style="margin-bottom: 14px;">
@@ -455,6 +562,101 @@
                     <span class="pv-input">sarah@company.com</span>
                   </div>
                   <div class="pv-cta" style="margin-top: 8px;">Confirm Booking</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Miniature Directory Preview A: Editorial Split (/) -->
+            <div class="pv-layout pv-editorial pv-bg-target" data-pv-layout="editorial" data-pv-kind="directory" style="display: none;">
+              <div class="pv-topbar">
+                <div class="pv-brand">
+                  <span class="pv-logo-slot"></span>
+                  <span class="pv-brand-name">{{ brand_preview_name }}</span>
+                  <span class="pv-slug-pill mono">{{ preview_topics_count_label }}</span>
+                </div>
+              </div>
+              <div class="pv-dir-head">
+                <span class="pv-avatar-slot"></span>
+                <div class="pv-title pv-host-name" style="margin: 0; font-size: 14px;">{{ host_name }}</div>
+                <div class="pv-host-headline" style="font-size: 10px; color: var(--pv-accent); font-weight: 500;{% if host_headline.is_empty() %} display: none;{% endif %}">{{ host_headline }}</div>
+                <div class="pv-welcome-text" style="{% if welcome_message.is_empty() %}display: none;{% endif %}">{{ welcome_message }}</div>
+              </div>
+              <div class="pv-dir-grid">
+                {% for mt in preview_topics %}
+                <div class="pv-dir-card">
+                  <span class="pv-topic-dot" style="background: {{ mt.topic_color }};"></span>
+                  <div style="min-width: 0; flex: 1;">
+                    <div class="pv-dir-title">{{ mt.title }}</div>
+                    <div class="pv-dir-meta mono">{{ mt.duration_label }}</div>
+                  </div>
+                  <span class="pv-dir-arrow">&rarr;</span>
+                </div>
+                {% endfor %}
+              </div>
+              <div class="pv-footer" data-pv-footer>Powered by RustCal</div>
+            </div>
+
+            <!-- Miniature Directory Preview B: Minimal Centered (/) -->
+            <div class="pv-layout pv-centered pv-bg-target" data-pv-layout="centered" data-pv-kind="directory" style="display: none;">
+              <div class="pv-dir-head" style="margin-bottom: 4px;">
+                <span class="pv-avatar-slot"></span>
+                <div class="pv-title pv-host-name" style="margin: 0; font-size: 15px;">{{ host_name }}</div>
+                <div class="pv-host-headline" style="font-size: 10px; color: var(--pv-accent); font-weight: 500;{% if host_headline.is_empty() %} display: none;{% endif %}">{{ host_headline }}</div>
+                <div class="pv-welcome-text" style="{% if welcome_message.is_empty() %}display: none;{% endif %}">{{ welcome_message }}</div>
+              </div>
+              <div class="pv-dir-grid">
+                {% for mt in preview_topics %}
+                <div class="pv-dir-card">
+                  <span class="pv-topic-dot" style="background: {{ mt.topic_color }};"></span>
+                  <div style="min-width: 0; flex: 1;">
+                    <div class="pv-dir-title">{{ mt.title }}</div>
+                    <div class="pv-dir-meta mono">{{ mt.duration_label }}</div>
+                  </div>
+                  <span class="pv-dir-arrow">&rarr;</span>
+                </div>
+                {% endfor %}
+              </div>
+              <div class="pv-footer" data-pv-footer>Powered by RustCal</div>
+            </div>
+
+            <!-- Miniature Directory Preview C: Studio Sidebar (/) -->
+            <div class="pv-layout pv-sidebar" data-pv-layout="sidebar" data-pv-kind="directory" style="display: none;">
+              <div class="pv-side-pane">
+                <div>
+                  <div class="pv-brand" style="margin-bottom: 10px;">
+                    <span class="pv-logo-slot"></span>
+                    <span class="pv-brand-name">{{ brand_preview_name }}</span>
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 7px; margin-bottom: 8px;">
+                    <span class="pv-avatar-slot pv-avatar-side"></span>
+                    <div style="min-width: 0;">
+                      <div class="pv-title pv-host-name" style="color: inherit; font-size: 13px; margin: 0;">{{ host_name }}</div>
+                      <div class="pv-host-headline" style="font-size: 9px; opacity: 0.82;{% if host_headline.is_empty() %} display: none;{% endif %}">{{ host_headline }}</div>
+                    </div>
+                  </div>
+                  <div class="pv-welcome-text" style="color: inherit; opacity: 0.82; margin-bottom: 8px;{% if welcome_message.is_empty() %} display: none;{% endif %}">{{ welcome_message }}</div>
+                  <div class="pv-side-tz mono">{{ host_timezone }}</div>
+                </div>
+                <div class="pv-side-foot" data-pv-footer>Powered by RustCal</div>
+              </div>
+              <div class="pv-main-pane pv-bg-target">
+                <div class="pv-side-box" style="padding: 8px 10px;">
+                  <div style="display: flex; align-items: center; justify-content: space-between;">
+                    <span class="pv-subhead" style="margin: 0;">Choose a Session</span>
+                    <span class="pv-slug-pill mono" style="font-size: 9px;">{{ preview_topics_count_label }}</span>
+                  </div>
+                </div>
+                <div class="pv-dir-grid">
+                  {% for mt in preview_topics %}
+                  <div class="pv-dir-card">
+                    <span class="pv-topic-dot" style="background: {{ mt.topic_color }};"></span>
+                    <div style="min-width: 0; flex: 1;">
+                      <div class="pv-dir-title">{{ mt.title }}</div>
+                      <div class="pv-dir-meta mono">{{ mt.duration_label }}</div>
+                    </div>
+                    <span class="pv-dir-arrow">&rarr;</span>
+                  </div>
+                  {% endfor %}
                 </div>
               </div>
             </div>

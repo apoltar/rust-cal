@@ -1139,6 +1139,8 @@ pub async fn sync_existing_bookings_to_google(state: &AppState) -> Result<usize,
                 description: String::new(),
                 location_label: String::new(),
                 active: true,
+                topic_color: "#F97316".to_string(),
+                show_on_directory: true,
             });
         if let Ok((event_id, meet_link)) = create_google_event_for(
             state,

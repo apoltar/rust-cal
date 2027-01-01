@@ -2,7 +2,9 @@ use std::sync::OnceLock;
 
 use askama::Template;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, SET_COOKIE,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -12,9 +14,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::db::{
-    compute_monogram, decode_image_data_uri, sanitize_hex_color, sanitize_hex_color_or,
-    sha256_hex, wallpaper_url_from_hash, AppearanceV2Update, AvailabilityRule, BookingError,
-    NewBookingRequest, Settings, MAX_CALENDAR_SOURCES,
+    avatar_url_from_hash, compute_monogram, decode_image_data_uri, logo_asset_url,
+    sanitize_hex_color, sanitize_hex_color_or, sanitize_topic_color, sha256_hex,
+    wallpaper_url_from_hash, AppearanceV2Update, AvailabilityRule, BookingError, NewBookingRequest,
+    PublicProfileUpdate, Settings, MAX_CALENDAR_SOURCES, TOPIC_COLOR_PRESETS,
+};
+use crate::favicon::{
+    brand_apple_touch_icon_bytes, brand_favicon_ico_bytes, render_slot_pills_favicon_svg,
 };
 use crate::ics::{generate_booking_ics, google_calendar_template_url};
 use crate::mcp::{handle_jsonrpc, parse_scopes};
@@ -32,13 +38,14 @@ use crate::AppState;
 
 const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
+const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
 const SESSION_COOKIE: &str = "rustcal_session";
 
 fn asset_version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION
         .get_or_init(|| {
-            let full = crate::db::sha256_hex(&format!("{APP_CSS}::{APP_JS}"));
+            let full = crate::db::sha256_hex(&format!("{APP_CSS}::{APP_JS}::{FAVICON_SVG}"));
             format!("v2-{}", &full[..10])
         })
         .as_str()
@@ -47,17 +54,28 @@ fn asset_version() -> &'static str {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/favicon.svg", get(serve_favicon_svg))
+        .route("/favicon.ico", get(serve_favicon_ico))
+        .route("/apple-touch-icon.png", get(serve_apple_touch_icon))
         .route("/static/app.css", get(serve_css))
         .route("/static/app.js", get(serve_js))
         .route("/static/wallpaper/:hash", get(serve_wallpaper))
+        .route("/static/avatar/:hash", get(serve_avatar))
+        .route("/static/logo/:hash", get(serve_custom_logo))
+        .route("/static/favicon/:spec", get(serve_dynamic_favicon_svg))
         .route("/static/:ver/app.css", get(serve_css_versioned))
         .route("/static/:ver/app.js", get(serve_js_versioned))
+        .route("/static/:ver/favicon.svg", get(serve_favicon_svg_versioned))
         .route("/mcp", post(mcp_http_handler))
-        .route("/", get(root_redirect))
+        .route("/", get(root_page))
         .route("/setup", get(setup_page).post(setup_submit))
         .route("/admin/login", get(login_page).post(login_submit))
         .route("/admin/logout", post(logout_submit))
         .route("/admin", get(admin_bookings_page))
+        .route(
+            "/admin/public-profile",
+            post(admin_save_public_profile).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/admin/links", post(admin_create_burn_link))
         .route("/admin/meeting-types", post(admin_upsert_meeting_type))
         .route("/admin/meeting-types/:id/toggle", post(admin_toggle_meeting_type))
@@ -154,6 +172,98 @@ async fn serve_js_versioned(Path(_ver): Path<String>) -> impl IntoResponse {
     )
 }
 
+async fn serve_favicon_svg() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        FAVICON_SVG,
+    )
+}
+
+async fn serve_favicon_svg_versioned(Path(_ver): Path<String>) -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        FAVICON_SVG,
+    )
+}
+
+async fn serve_favicon_ico() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "image/x-icon"),
+            (CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        brand_favicon_ico_bytes(),
+    )
+}
+
+async fn serve_apple_touch_icon() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "image/png"),
+            (CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        brand_apple_touch_icon_bytes(),
+    )
+}
+
+async fn serve_dynamic_favicon_svg(Path(spec): Path<String>) -> impl IntoResponse {
+    let raw = spec.strip_suffix(".svg").unwrap_or(&spec);
+    let candidate = format!("#{raw}");
+    let svg = render_slot_pills_favicon_svg(&candidate);
+    (
+        [
+            (CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        svg,
+    )
+}
+
+async fn serve_custom_logo(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Response {
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found").into_response();
+    }
+
+    let uri = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_settings().ok())
+        .map(|s| s.logo_data_uri)
+        .unwrap_or_default();
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || !sha256_hex(trimmed).starts_with(&hash) {
+        return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found").into_response();
+    }
+
+    let Some((mime, raw_bytes)) = decode_image_data_uri(trimmed) else {
+        return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found").into_response();
+    };
+
+    binary_asset_response(mime, raw_bytes)
+}
+
+fn guest_favicon_link(settings: &Settings) -> (String, &'static str) {
+    let trimmed_logo = settings.logo_data_uri.trim();
+    if !trimmed_logo.is_empty() {
+        if let Some((mime, _)) = decode_image_data_uri(trimmed_logo) {
+            let hash = sha256_hex(trimmed_logo);
+            return (format!("/static/logo/{}", &hash[..16]), mime);
+        }
+    }
+    let hex = sanitize_hex_color(&settings.accent_color);
+    (format!("/static/favicon/{}.svg", &hex[1..]), "image/svg+xml")
+}
+
 async fn serve_wallpaper(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -207,27 +317,227 @@ async fn serve_wallpaper(
         .into_response()
 }
 
-async fn root_redirect(State(state): State<AppState>) -> Redirect {
-    let (initialized, default_slug) = state
+fn binary_asset_response(mime: &'static str, bytes: Vec<u8>) -> Response {
+    let mut resp = (
+        [
+            (CONTENT_TYPE, mime),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        axum::body::Body::from(bytes),
+    )
+        .into_response();
+    if mime == "image/svg+xml" {
+        resp.headers_mut().insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+        );
+    }
+    resp
+}
+
+async fn serve_avatar(State(state): State<AppState>, Path(hash): Path<String>) -> Response {
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found").into_response();
+    }
+
+    if let Ok(guard) = state.avatar_cache.lock() {
+        if let Some((ref cached_hash, mime, ref bytes)) = *guard {
+            if cached_hash == &hash {
+                return binary_asset_response(mime, bytes.to_vec());
+            }
+        }
+    }
+
+    let uri = state
         .db
         .lock()
         .ok()
-        .map(|db| {
-            let init = db.get_settings().map(|s| s.initialized).unwrap_or(false);
-            let slug = db
-                .list_meeting_types()
-                .ok()
-                .and_then(|v| v.into_iter().next())
-                .map(|m| m.slug)
-                .unwrap_or_else(|| "30m".to_string());
-            (init, slug)
-        })
-        .unwrap_or((false, "30m".to_string()));
-    if !initialized {
-        Redirect::to("/setup")
-    } else {
-        Redirect::to(&format!("/{default_slug}"))
+        .and_then(|db| db.get_avatar_data_uri().ok())
+        .unwrap_or_default();
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || !sha256_hex(trimmed).starts_with(&hash) {
+        return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found").into_response();
     }
+
+    let Some((mime, raw_bytes)) = decode_image_data_uri(trimmed) else {
+        return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not Found").into_response();
+    };
+
+    let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(raw_bytes);
+    if let Ok(mut guard) = state.avatar_cache.lock() {
+        *guard = Some((hash, mime, shared.clone()));
+    }
+
+    binary_asset_response(mime, shared.to_vec())
+}
+
+fn format_duration_label(duration_minutes: i64) -> String {
+    if duration_minutes >= 120 && duration_minutes % 60 == 0 {
+        format!("{} hr", duration_minutes / 60)
+    } else {
+        format!("{duration_minutes} min")
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct HostDirectoryQuery {
+    tz: Option<String>,
+}
+
+struct DirectoryTopicVm {
+    href: String,
+    title: String,
+    duration_label: String,
+    location_label: String,
+    description: String,
+    topic_color: String,
+}
+
+#[derive(Template)]
+#[template(path = "host_directory.html")]
+struct HostDirectoryTemplate {
+    asset_v: &'static str,
+    guest_favicon_href: String,
+    guest_favicon_type: &'static str,
+    theme_css: String,
+    is_theme_centered: bool,
+    is_theme_sidebar: bool,
+    surface_tone: String,
+    brand_display_name: String,
+    public_domain: String,
+    has_custom_logo: bool,
+    logo_data_uri: String,
+    show_monogram: bool,
+    brand_monogram: String,
+    hide_powered_by: bool,
+    host_name: String,
+    host_initial: String,
+    host_headline: String,
+    welcome_message: String,
+    host_timezone: String,
+    avatar_url: String,
+    topics: Vec<DirectoryTopicVm>,
+    topics_count_label: String,
+}
+
+async fn root_page(
+    State(state): State<AppState>,
+    Query(q): Query<HostDirectoryQuery>,
+) -> Response {
+    let (settings, active_mts, listed_mts) = {
+        let db = match state.db.lock() {
+            Ok(d) => d,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
+        };
+        let settings = match db.get_settings() {
+            Ok(s) => s,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
+        };
+        let active_mts = db.list_meeting_types().unwrap_or_default();
+        let listed_mts = db.list_directory_meeting_types().unwrap_or_default();
+        (settings, active_mts, listed_mts)
+    };
+
+    if !settings.initialized {
+        return Redirect::to("/setup").into_response();
+    }
+
+    let tz_clean = q
+        .tz
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if settings.root_mode == "redirect" {
+        let default_slug = active_mts
+            .first()
+            .map(|m| m.slug.as_str())
+            .unwrap_or("30m");
+        let target = match tz_clean {
+            Some(tz) => format!("/{default_slug}?tz={}", urlencoding::encode(tz)),
+            None => format!("/{default_slug}"),
+        };
+        return Redirect::to(&target).into_response();
+    }
+
+    trigger_external_busy_refresh_background(&state, std::time::Duration::from_secs(60));
+
+    let theme_css = build_guest_theme_css(&settings);
+    let (guest_favicon_href, guest_favicon_type) = guest_favicon_link(&settings);
+    let is_theme_centered = settings.layout_theme == "centered";
+    let is_theme_sidebar = settings.layout_theme == "sidebar";
+    let brand_display_name = if settings.brand_name.trim().is_empty() {
+        "RustCal".to_string()
+    } else {
+        settings.brand_name.clone()
+    };
+    let brand_monogram = compute_monogram(&settings.brand_name, &settings.host_name);
+    let logo_url = logo_asset_url(&settings.logo_data_uri).unwrap_or_default();
+    let has_custom_logo = !logo_url.is_empty();
+    let show_monogram = !has_custom_logo && settings.monogram_fallback;
+    let public_domain = settings
+        .public_base_url
+        .trim_end_matches('/')
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .to_string();
+    let host_initial = settings
+        .host_name
+        .chars()
+        .next()
+        .unwrap_or('A')
+        .to_uppercase()
+        .to_string();
+    let avatar_url = avatar_url_from_hash(&settings.avatar_hash).unwrap_or_default();
+
+    let topics: Vec<DirectoryTopicVm> = listed_mts
+        .into_iter()
+        .map(|m| {
+            let href = match tz_clean {
+                Some(tz) => format!("/{}?tz={}", m.slug, urlencoding::encode(tz)),
+                None => format!("/{}", m.slug),
+            };
+            DirectoryTopicVm {
+                href,
+                title: m.title,
+                duration_label: format_duration_label(m.duration_minutes),
+                location_label: m.location_label,
+                description: m.description,
+                topic_color: sanitize_topic_color(&m.topic_color),
+            }
+        })
+        .collect();
+
+    let topics_count_label = if topics.len() == 1 {
+        "1 topic".to_string()
+    } else {
+        format!("{} topics", topics.len())
+    };
+
+    render_html(HostDirectoryTemplate {
+        asset_v: asset_version(),
+        guest_favicon_href,
+        guest_favicon_type,
+        theme_css,
+        is_theme_centered,
+        is_theme_sidebar,
+        surface_tone: settings.surface_tone,
+        brand_display_name,
+        public_domain,
+        has_custom_logo,
+        logo_data_uri: logo_url,
+        show_monogram,
+        brand_monogram,
+        hide_powered_by: settings.hide_powered_by,
+        host_name: settings.host_name,
+        host_initial,
+        host_headline: settings.host_headline,
+        welcome_message: settings.welcome_message,
+        host_timezone: settings.host_timezone,
+        avatar_url,
+        topics,
+        topics_count_label,
+    })
 }
 
 // ---------- Setup & Auth ----------
@@ -610,6 +920,8 @@ pub fn build_guest_theme_css(settings: &Settings) -> String {
 #[template(path = "guest_booking.html")]
 struct GuestBookingTemplate {
     asset_v: &'static str,
+    guest_favicon_href: String,
+    guest_favicon_type: &'static str,
     theme_css: String,
     is_theme_centered: bool,
     is_theme_sidebar: bool,
@@ -623,11 +935,16 @@ struct GuestBookingTemplate {
     hide_powered_by: bool,
     meeting_slug: String,
     meeting_title: String,
+    topic_color: String,
     duration_minutes: i64,
     location_label: String,
     meeting_description: String,
     host_name: String,
     host_initial: String,
+    host_headline: String,
+    avatar_url: String,
+    show_back_to_directory: bool,
+    directory_back_url: String,
     guest_timezone: String,
     timezones: Vec<TzOptionVm>,
     initial_tz_compare: String,
@@ -946,6 +1263,7 @@ async fn guest_booking_page(
     let next_week_url = build_query_url(Some(&next_week_iso), None);
 
     let theme_css = build_guest_theme_css(&settings);
+    let (guest_favicon_href, guest_favicon_type) = guest_favicon_link(&settings);
     let is_theme_centered = settings.layout_theme == "centered";
     let is_theme_sidebar = settings.layout_theme == "sidebar";
     let brand_display_name = if settings.brand_name.trim().is_empty() {
@@ -954,7 +1272,8 @@ async fn guest_booking_page(
         settings.brand_name.clone()
     };
     let brand_monogram = compute_monogram(&settings.brand_name, &settings.host_name);
-    let has_custom_logo = !settings.logo_data_uri.trim().is_empty();
+    let logo_url = logo_asset_url(&settings.logo_data_uri).unwrap_or_default();
+    let has_custom_logo = !logo_url.is_empty();
     let show_monogram = !has_custom_logo && settings.monogram_fallback;
     let public_domain = settings
         .public_base_url
@@ -962,9 +1281,19 @@ async fn guest_booking_page(
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .to_string();
+    let avatar_url = avatar_url_from_hash(&settings.avatar_hash).unwrap_or_default();
+    let show_back_to_directory =
+        settings.root_mode != "redirect" && meeting.show_on_directory && burn_link.is_none();
+    let directory_back_url = match q.tz.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tz) => format!("/?tz={}", urlencoding::encode(tz)),
+        None => "/".to_string(),
+    };
+    let topic_color = sanitize_topic_color(&meeting.topic_color);
 
     render_html(GuestBookingTemplate {
         asset_v: asset_version(),
+        guest_favicon_href,
+        guest_favicon_type,
         theme_css,
         is_theme_centered,
         is_theme_sidebar,
@@ -972,17 +1301,22 @@ async fn guest_booking_page(
         brand_display_name,
         public_domain,
         has_custom_logo,
-        logo_data_uri: settings.logo_data_uri,
+        logo_data_uri: logo_url,
         show_monogram,
         brand_monogram,
         hide_powered_by: settings.hide_powered_by,
         meeting_slug: meeting.slug.clone(),
         meeting_title: meeting.title,
+        topic_color,
         duration_minutes: meeting.duration_minutes,
         location_label: meeting.location_label,
         meeting_description: meeting.description,
         host_name: settings.host_name,
         host_initial,
+        host_headline: settings.host_headline,
+        avatar_url,
+        show_back_to_directory,
+        directory_back_url,
         guest_timezone: guest_tz_name.clone(),
         timezones: build_tz_options(&guest_tz_name),
         initial_tz_compare,
@@ -1188,6 +1522,8 @@ async fn guest_book_submit(
 #[template(path = "booking_confirmed.html")]
 struct BookingConfirmedTemplate {
     asset_v: &'static str,
+    guest_favicon_href: String,
+    guest_favicon_type: &'static str,
     theme_css: String,
     surface_tone: String,
     brand_display_name: String,
@@ -1243,6 +1579,8 @@ async fn booking_confirmed_page(
                 description: String::new(),
                 location_label: String::new(),
                 active: true,
+                topic_color: "#F97316".to_string(),
+                show_on_directory: true,
             });
         (settings, booking, meeting)
     };
@@ -1260,22 +1598,26 @@ async fn booking_confirmed_page(
     );
     let google_cal_url = google_calendar_template_url(&booking, &meeting, &settings);
     let theme_css = build_guest_theme_css(&settings);
+    let (guest_favicon_href, guest_favicon_type) = guest_favicon_link(&settings);
     let brand_display_name = if settings.brand_name.trim().is_empty() {
         "RustCal".to_string()
     } else {
         settings.brand_name.clone()
     };
     let brand_monogram = compute_monogram(&settings.brand_name, &settings.host_name);
-    let has_custom_logo = !settings.logo_data_uri.trim().is_empty();
+    let logo_url = logo_asset_url(&settings.logo_data_uri).unwrap_or_default();
+    let has_custom_logo = !logo_url.is_empty();
     let show_monogram = !has_custom_logo && settings.monogram_fallback;
 
     render_html(BookingConfirmedTemplate {
         asset_v: asset_version(),
+        guest_favicon_href,
+        guest_favicon_type,
         theme_css,
         surface_tone: settings.surface_tone,
         brand_display_name,
         has_custom_logo,
-        logo_data_uri: settings.logo_data_uri,
+        logo_data_uri: logo_url,
         show_monogram,
         brand_monogram,
         hide_powered_by: settings.hide_powered_by,
@@ -1327,6 +1669,8 @@ async fn booking_download_ics(
                 description: String::new(),
                 location_label: String::new(),
                 active: true,
+                topic_color: "#F97316".to_string(),
+                show_on_directory: true,
             });
         (settings, booking, meeting)
     };
@@ -1416,14 +1760,22 @@ struct MeetingTypeOptionVm {
     duration_minutes: i64,
 }
 
+struct TopicColorPresetVm {
+    hex: &'static str,
+    label: &'static str,
+}
+
 struct MeetingTypeRowVm {
     id: i64,
     slug: String,
     title: String,
     duration_minutes: i64,
+    duration_label: String,
     location_label: String,
     description: String,
     active: bool,
+    topic_color: String,
+    show_on_directory: bool,
     full_url: String,
 }
 
@@ -1438,6 +1790,8 @@ struct AdminBookingsTemplate {
     public_booking_url: String,
     show_new_mt: bool,
     editing_id: i64,
+    topic_color_presets: Vec<TopicColorPresetVm>,
+    next_default_topic_color: String,
     total_upcoming: usize,
     today_header: String,
     today_count_label: String,
@@ -1594,17 +1948,33 @@ async fn admin_bookings_page(
             full_url: format!("{base}/{}", m.slug),
             slug: m.slug,
             title: m.title,
+            duration_label: format_duration_label(m.duration_minutes),
             duration_minutes: m.duration_minutes,
             location_label: m.location_label,
             description: m.description,
             active: m.active,
+            topic_color: sanitize_topic_color(&m.topic_color),
+            show_on_directory: m.show_on_directory,
         })
         .collect();
 
     let default_slug = meeting_types
         .first()
-        .map(|m| m.slug.as_str())
-        .unwrap_or("30m");
+        .map(|m| m.slug.clone())
+        .unwrap_or_else(|| "30m".to_string());
+    let public_booking_url = if settings.root_mode != "redirect" {
+        format!("{base}/")
+    } else {
+        format!("{base}/{default_slug}")
+    };
+    let topic_color_presets: Vec<TopicColorPresetVm> = TOPIC_COLOR_PRESETS
+        .iter()
+        .map(|(hex, label)| TopicColorPresetVm { hex, label })
+        .collect();
+    let next_default_topic_color = TOPIC_COLOR_PRESETS
+        [all_meeting_types.len() % TOPIC_COLOR_PRESETS.len()]
+    .0
+    .to_string();
 
     render_html(AdminBookingsTemplate {
         asset_v: asset_version(),
@@ -1612,9 +1982,11 @@ async fn admin_bookings_page(
         flash: q.flash.unwrap_or_default(),
         flash_error: q.err.unwrap_or_default(),
         flash_copy_url: q.copy.unwrap_or_default(),
-        public_booking_url: format!("{base}/{default_slug}"),
+        public_booking_url,
         show_new_mt: q.new_mt.is_some(),
         editing_id: q.edit_mt.unwrap_or(0),
+        topic_color_presets,
+        next_default_topic_color,
         total_upcoming,
         today_header,
         today_count_label,
@@ -1628,6 +2000,64 @@ async fn admin_bookings_page(
 }
 
 #[derive(Deserialize)]
+struct PublicProfileForm {
+    #[serde(default)]
+    host_name: String,
+    #[serde(default)]
+    root_mode: String,
+    #[serde(default)]
+    host_headline: String,
+    #[serde(default)]
+    welcome_message: String,
+    #[serde(default)]
+    avatar_data_uri: String,
+    #[serde(default)]
+    avatar_filename: String,
+    #[serde(default)]
+    clear_avatar: String,
+}
+
+async fn admin_save_public_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PublicProfileForm>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let res = state
+        .db
+        .lock()
+        .map_err(|_| "DB lock".to_string())
+        .and_then(|db| {
+            db.update_public_profile(PublicProfileUpdate {
+                host_name: &form.host_name,
+                root_mode: &form.root_mode,
+                host_headline: &form.host_headline,
+                welcome_message: &form.welcome_message,
+                avatar_data_uri: &form.avatar_data_uri,
+                avatar_filename: &form.avatar_filename,
+                clear_avatar: form.clear_avatar.trim() == "1",
+            })
+        });
+
+    match res {
+        Ok(()) => {
+            if let Ok(mut guard) = state.avatar_cache.lock() {
+                *guard = None;
+            }
+            Redirect::to("/admin/appearance?flash=Public+profile+and+home+page+updated.")
+                .into_response()
+        }
+        Err(err) => Redirect::to(&format!(
+            "/admin/appearance?err={}",
+            urlencoding::encode(&err)
+        ))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 struct UpsertMeetingTypeForm {
     #[serde(default)]
     id: Option<i64>,
@@ -1638,6 +2068,9 @@ struct UpsertMeetingTypeForm {
     location_label: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    topic_color: String,
+    show_on_directory: Option<String>,
 }
 
 async fn admin_upsert_meeting_type(
@@ -1649,6 +2082,7 @@ async fn admin_upsert_meeting_type(
         return Redirect::to("/admin/login").into_response();
     }
     let editing_id = form.id.filter(|&v| v > 0);
+    let show_on_directory = form.show_on_directory.is_some();
     let res = {
         let mut db = match state.db.lock() {
             Ok(d) => d,
@@ -1656,20 +2090,24 @@ async fn admin_upsert_meeting_type(
         };
         let settings = db.get_settings().expect("settings");
         let saved = match editing_id {
-            Some(id) => db.update_meeting_type_by_id(
+            Some(id) => db.update_meeting_type_by_id_full(
                 id,
                 &form.slug,
                 &form.title,
                 form.duration_minutes,
                 &form.location_label,
                 &form.description,
+                &form.topic_color,
+                show_on_directory,
             ),
-            None => db.upsert_meeting_type(
+            None => db.upsert_meeting_type_full(
                 &form.slug,
                 &form.title,
                 form.duration_minutes,
                 &form.location_label,
                 &form.description,
+                &form.topic_color,
+                show_on_directory,
             ),
         };
         saved.map(|mt| {
@@ -3010,6 +3448,14 @@ struct AdminAppearanceTemplate {
     host_label: String,
     host_name: String,
     host_initial: String,
+    host_headline: String,
+    welcome_message: String,
+    has_avatar: bool,
+    avatar_url: String,
+    avatar_filename: String,
+    is_root_directory: bool,
+    preview_topics: Vec<DirectoryTopicVm>,
+    preview_topics_count_label: String,
     public_domain: String,
     sample_slug: String,
     sample_title: String,
@@ -3063,19 +3509,40 @@ async fn admin_appearance_page(
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
-    let (settings, sample_meeting) = {
+    let (settings, sample_meeting, listed_mts) = {
         let db = match state.db.lock() {
             Ok(d) => d,
             Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
         };
         let settings = db.get_settings().expect("settings");
         let sample = db.list_meeting_types().ok().and_then(|v| v.into_iter().next());
-        (settings, sample)
+        let listed = db.list_directory_meeting_types().unwrap_or_default();
+        (settings, sample, listed)
     };
 
     let (sample_slug, sample_title, sample_duration) = match sample_meeting {
         Some(m) => (m.slug, m.title, m.duration_minutes),
         None => ("30m".to_string(), "Meeting".to_string(), 30),
+    };
+    let avatar_url = avatar_url_from_hash(&settings.avatar_hash).unwrap_or_default();
+    let has_avatar = !avatar_url.is_empty();
+    let is_root_directory = settings.root_mode != "redirect";
+    let preview_topics: Vec<DirectoryTopicVm> = listed_mts
+        .into_iter()
+        .take(4)
+        .map(|m| DirectoryTopicVm {
+            href: format!("/{}", m.slug),
+            title: m.title,
+            duration_label: format_duration_label(m.duration_minutes),
+            location_label: m.location_label,
+            description: m.description,
+            topic_color: sanitize_topic_color(&m.topic_color),
+        })
+        .collect();
+    let preview_topics_count_label = if preview_topics.len() == 1 {
+        "1 topic".to_string()
+    } else {
+        format!("{} topics", preview_topics.len())
     };
 
     let base = settings.public_base_url.trim_end_matches('/');
@@ -3122,11 +3589,21 @@ async fn admin_appearance_page(
     let is_corner_pill = settings.corner_style == "pill";
     let is_corner_rounded = !is_corner_sharp && !is_corner_pill;
 
+    let logo_url = logo_asset_url(&settings.logo_data_uri).unwrap_or_default();
+    let has_custom_logo = !logo_url.is_empty();
     render_html(AdminAppearanceTemplate {
         asset_v: asset_version(),
         host_label: format_host_label(&settings),
         host_name: settings.host_name,
         host_initial,
+        host_headline: settings.host_headline,
+        welcome_message: settings.welcome_message,
+        has_avatar,
+        avatar_url,
+        avatar_filename: settings.avatar_filename,
+        is_root_directory,
+        preview_topics,
+        preview_topics_count_label,
         public_domain,
         sample_slug,
         sample_title,
@@ -3167,14 +3644,28 @@ async fn admin_appearance_page(
         corner_style: settings.corner_style,
         hide_powered_by: settings.hide_powered_by,
         monogram_fallback: settings.monogram_fallback,
-        has_custom_logo: !settings.logo_data_uri.trim().is_empty(),
-        logo_data_uri: settings.logo_data_uri,
+        has_custom_logo,
+        logo_data_uri: logo_url,
         logo_filename: settings.logo_filename,
     })
 }
 
 #[derive(Deserialize)]
 struct AppearanceForm {
+    #[serde(default)]
+    root_mode: String,
+    #[serde(default)]
+    host_name: String,
+    #[serde(default)]
+    host_headline: String,
+    #[serde(default)]
+    welcome_message: String,
+    #[serde(default)]
+    avatar_data_uri: String,
+    #[serde(default)]
+    avatar_filename: String,
+    #[serde(default)]
+    clear_avatar: String,
     #[serde(default)]
     layout_theme: String,
     #[serde(default)]
@@ -3221,6 +3712,10 @@ async fn admin_save_appearance(
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
+    let has_profile_fields = !form.root_mode.trim().is_empty()
+        || !form.host_name.trim().is_empty()
+        || !form.avatar_data_uri.trim().is_empty()
+        || form.clear_avatar.trim() == "1";
     let res = state
         .db
         .lock()
@@ -3244,7 +3739,19 @@ async fn admin_save_appearance(
                 bg_image_data_uri: &form.bg_image_data_uri,
                 bg_image_filename: &form.bg_image_filename,
                 clear_bg_image: form.clear_bg_image.trim() == "1",
-            })
+            })?;
+            if has_profile_fields {
+                db.update_public_profile(PublicProfileUpdate {
+                    host_name: &form.host_name,
+                    root_mode: &form.root_mode,
+                    host_headline: &form.host_headline,
+                    welcome_message: &form.welcome_message,
+                    avatar_data_uri: &form.avatar_data_uri,
+                    avatar_filename: &form.avatar_filename,
+                    clear_avatar: form.clear_avatar.trim() == "1",
+                })?;
+            }
+            Ok(())
         });
 
     match res {
@@ -3252,7 +3759,10 @@ async fn admin_save_appearance(
             if let Ok(mut guard) = state.wallpaper_cache.lock() {
                 *guard = None;
             }
-            Redirect::to("/admin/appearance?flash=Appearance+and+theme+settings+saved.")
+            if let Ok(mut guard) = state.avatar_cache.lock() {
+                *guard = None;
+            }
+            Redirect::to("/admin/appearance?flash=Appearance+and+public+profile+settings+saved.")
                 .into_response()
         }
         Err(err) => Redirect::to(&format!(
