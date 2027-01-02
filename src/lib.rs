@@ -32,6 +32,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Builds state with an explicit reverse-proxy trust mode (see `RUSTCAL_TRUSTED_PROXY`).
+    pub fn with_trusted_proxy(db: Database, mode: security::TrustedProxy) -> Self {
+        Self {
+            security: Arc::new(SecurityGuard::with_trusted_proxy(mode)),
+            ..Self::new(db)
+        }
+    }
+
     pub fn new(db: Database) -> Self {
         Self {
             db: Arc::new(Mutex::new(db)),

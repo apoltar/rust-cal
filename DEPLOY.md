@@ -38,6 +38,8 @@ WorkingDirectory=/var/lib/rustcal
 Environment="RUSTCAL_BIND=127.0.0.1:3000"
 Environment="RUSTCAL_DB=/var/lib/rustcal/rustcal.db"
 Environment="RUSTCAL_PUBLIC_URL=https://meet.yourdomain.com"
+# Trust CF-Connecting-IP from the local cloudflared tunnel for per-client rate limits
+Environment="RUSTCAL_TRUSTED_PROXY=cloudflare"
 # Optional: enable Cloudflare Turnstile bot protection for guest slot bookings
 # Environment="RUSTCAL_TURNSTILE_SITE_KEY=0x4AAAAAAA..."
 # Environment="RUSTCAL_TURNSTILE_SECRET=0x4AAAAAAA..."
@@ -77,11 +79,30 @@ cloudflared tunnel run --url http://127.0.0.1:3000 rustcal
 ```bash
 docker build -t rustcal .
 docker run -d --name rustcal \
-  -p 3000:3000 \
+  -p 127.0.0.1:3000:3000 \
   -v rustcal_data:/data \
   -e RUSTCAL_PUBLIC_URL=https://meet.yourdomain.com \
+  -e RUSTCAL_TRUSTED_PROXY=cloudflare \
   rustcal
 ```
+
+Publish the port on `127.0.0.1` only and put cloudflared / Caddy / nginx in front. Set `RUSTCAL_TRUSTED_PROXY` to match that proxy (see below).
+
+## Client IP & Reverse Proxies (`RUSTCAL_TRUSTED_PROXY`)
+
+Login lockout and all anti-abuse rate limits are keyed by client IP. Forwarding headers can be forged by clients, so RustCal ignores them unless you opt in. Headers are only read when the direct TCP peer is loopback or a private address.
+
+| Value | Use when | Client IP source |
+|-------|----------|------------------|
+| `none` (default) | RustCal is exposed directly | TCP peer address |
+| `cloudflare` | Cloudflare Tunnel (`cloudflared`) or Cloudflare-proxied origin that accepts **only** Cloudflare traffic | `CF-Connecting-IP` |
+| `xff` | Caddy (`reverse_proxy`) or nginx with `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for` | Rightmost `X-Forwarded-For` entry |
+| `xff:N` | N proxies in a chain (e.g. CDN -> nginx -> RustCal) | N-th entry from the right |
+
+> Do **not** use `cloudflare` behind Caddy/nginx without Cloudflare: clients could then set `CF-Connecting-IP` themselves.
+> With `none` behind a proxy, all clients share one IP bucket and a failed-login burst slows logins for everyone.
+
+Even with IP spoofing, RustCal adds a global brake: after 10 failed admin logins in 15 minutes from any IPs, login attempts are limited to one every 5 seconds.
 
 ## Bot Protection (Cloudflare Turnstile)
 

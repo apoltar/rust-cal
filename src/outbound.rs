@@ -405,6 +405,7 @@ pub fn is_non_global_ip(ip: IpAddr) -> bool {
             let is_zero_net = oct[0] == 0;
             let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
             let is_reserved = oct[0] >= 240;
+            let is_ietf_protocol = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -416,12 +417,28 @@ pub fn is_non_global_ip(ip: IpAddr) -> bool {
                 || is_zero_net
                 || is_benchmark
                 || is_reserved
+                || is_ietf_protocol
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_non_global_ip(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            let embedded_v4 = |hi: u16, lo: u16| {
+                std::net::Ipv4Addr::new((hi >> 8) as u8, (hi & 0xff) as u8, (lo >> 8) as u8, (lo & 0xff) as u8)
+            };
+            // NAT64 well-known prefix 64:ff9b::/96 embeds the target IPv4 in the last 32 bits
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                return is_non_global_ip(IpAddr::V4(embedded_v4(seg[6], seg[7])));
+            }
+            // 6to4 2002::/16 embeds the IPv4 relay address in bits 16..48
+            if seg[0] == 0x2002 {
+                return is_non_global_ip(IpAddr::V4(embedded_v4(seg[1], seg[2])));
+            }
+            // Teredo 2001:0::/32 tunnels to obfuscated IPv4 endpoints: never a legit .ics host
+            if seg[0] == 0x2001 && seg[1] == 0 {
+                return true;
+            }
             if seg[0..6] == [0, 0, 0, 0, 0, 0] && !(seg[6] == 0 && (seg[7] == 0 || seg[7] == 1)) {
                 let v4 = std::net::Ipv4Addr::new(
                     (seg[6] >> 8) as u8,

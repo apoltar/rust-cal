@@ -16,6 +16,13 @@ const LOGIN_REQ_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_MAX_REQS_PER_MIN: usize = 15;
 const TURNSTILE_REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
 const MCP_FLASH_TTL: Duration = Duration::from_secs(60);
+/// After this many failed logins (from any IP) inside `LOGIN_FAIL_WINDOW`, all login attempts
+/// are globally serialized to one per `GLOBAL_LOGIN_SLOWDOWN`, defeating IP-rotating brute force
+/// while still letting the owner in after a short wait (no hard lockout / DoS).
+const GLOBAL_LOGIN_SOFT_LIMIT: usize = 10;
+const GLOBAL_LOGIN_SLOWDOWN: Duration = Duration::from_secs(5);
+/// Max concurrent Argon2id hash/verify operations (each ~19 MiB RAM).
+pub const PASSWORD_HASH_CONCURRENCY: usize = 4;
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -151,43 +158,109 @@ pub fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Extracts the effective client IP, trusting Cloudflare / reverse-proxy headers only when
-/// the direct TCP peer is a trusted loopback/private proxy (e.g. cloudflared, Caddy, Nginx, Docker).
-pub fn extract_client_ip(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> IpAddr {
-    let trust_forwarded = match peer_addr {
-        Some(addr) => is_trusted_proxy_ip(addr.ip()),
-        None => true,
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TrustedProxy {
+    #[default]
+    None,
+    Cloudflare,
+    XForwardedFor { hops: usize },
+}
 
-    if trust_forwarded {
-        if let Some(cf) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return cf;
-        }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = xff
-                .split(',')
-                .next()
-                .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            {
-                return first;
+impl std::str::FromStr for TrustedProxy {
+    type Err = String;
+
+    /// Parses `RUSTCAL_TRUSTED_PROXY`: `none` (default), `cloudflare`, `xff`, or `xff:<hops>`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let v = s.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "" | "none" | "off" => Ok(TrustedProxy::None),
+            "cloudflare" | "cf" => Ok(TrustedProxy::Cloudflare),
+            "xff" => Ok(TrustedProxy::XForwardedFor { hops: 1 }),
+            other => {
+                let hops = other
+                    .strip_prefix("xff:")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|n| (1..=10).contains(n))
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid RUSTCAL_TRUSTED_PROXY '{s}' (expected none | cloudflare | xff | xff:<1-10>)"
+                        )
+                    })?;
+                Ok(TrustedProxy::XForwardedFor { hops })
             }
         }
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return real_ip;
-        }
+    }
+}
+
+/// Canonical per-mailbox key for anti-spam rate limits: lowercases, strips `+tags`,
+/// and removes dots for Gmail addresses so `Victim+1@x.com` and `victim@x.com` share a bucket.
+pub fn normalize_email_for_rate_limit(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let Some((local, domain)) = lower.rsplit_once('@') else {
+        return lower;
+    };
+    let mut local = local.split('+').next().unwrap_or(local).to_string();
+    if domain == "gmail.com" || domain == "googlemail.com" {
+        local.retain(|c| c != '.');
+    }
+    format!("{local}@{domain}")
+}
+
+fn header_ip(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+}
+
+/// Extracts the effective client IP.
+///
+/// Forwarding headers are client-controlled unless a known proxy overwrites them, so they are
+/// only honoured when explicitly configured via [`TrustedProxy`] AND the direct TCP peer is a
+/// loopback/private address (cloudflared, Caddy, Nginx, Docker network):
+/// - `None`: always the TCP peer address.
+/// - `Cloudflare`: only `CF-Connecting-IP` (Cloudflare overwrites it at the edge).
+/// - `XForwardedFor { hops }`: the `hops`-th entry from the RIGHT of `X-Forwarded-For`
+///   (entries to the left are supplied by the client and cannot be trusted).
+pub fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    mode: TrustedProxy,
+) -> IpAddr {
+    let peer_ip = peer_addr
+        .map(|a| a.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let peer_is_proxy = peer_addr.map_or(true, |a| is_trusted_proxy_ip(a.ip()));
+    if !peer_is_proxy {
+        return peer_ip;
     }
 
-    peer_addr
-        .map(|a| a.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    match mode {
+        TrustedProxy::None => peer_ip,
+        TrustedProxy::Cloudflare => header_ip(headers, "cf-connecting-ip").unwrap_or(peer_ip),
+        TrustedProxy::XForwardedFor { hops } => {
+            let chain: Vec<&str> = headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if hops == 0 || chain.len() < hops {
+                return peer_ip;
+            }
+            chain[chain.len() - hops]
+                .parse::<IpAddr>()
+                .unwrap_or(peer_ip)
+        }
+    }
+}
+
+#[derive(Default)]
+struct GlobalLoginState {
+    failures: VecDeque<Instant>,
+    last_attempt: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -199,8 +272,12 @@ struct LoginState {
 
 pub struct SecurityGuard {
     pub setup_token: String,
+    pub trusted_proxy: TrustedProxy,
     pub form_secret: Vec<u8>,
     login_states: Mutex<HashMap<IpAddr, LoginState>>,
+    global_login: Mutex<GlobalLoginState>,
+    /// Bounds concurrent Argon2id work so login floods cannot exhaust CPU/RAM.
+    pub password_hash_permits: tokio::sync::Semaphore,
     rate_windows: Mutex<HashMap<String, VecDeque<Instant>>>,
     turnstile_used: Mutex<HashMap<String, Instant>>,
     mcp_token_flash: Mutex<HashMap<String, (String, Instant)>>,
@@ -216,15 +293,56 @@ impl SecurityGuard {
     pub fn new() -> Self {
         Self {
             setup_token: random_hex(16),
+            trusted_proxy: TrustedProxy::None,
             form_secret: random_hex(32).into_bytes(),
             login_states: Mutex::new(HashMap::new()),
+            global_login: Mutex::new(GlobalLoginState::default()),
+            password_hash_permits: tokio::sync::Semaphore::new(PASSWORD_HASH_CONCURRENCY),
             rate_windows: Mutex::new(HashMap::new()),
             turnstile_used: Mutex::new(HashMap::new()),
             mcp_token_flash: Mutex::new(HashMap::new()),
         }
     }
 
+    pub fn with_trusted_proxy(mode: TrustedProxy) -> Self {
+        Self {
+            trusted_proxy: mode,
+            ..Self::new()
+        }
+    }
+
+    /// Returns `Err(wait_secs)` when this IP is locked out / over its request budget, or when the
+    /// global failed-login slowdown is active and another attempt ran less than 5 s ago.
     pub fn check_login_allowed(&self, ip: IpAddr) -> Result<(), u64> {
+        self.check_ip_login_allowed(ip)?;
+        self.check_global_login_allowed()
+    }
+
+    fn check_global_login_allowed(&self) -> Result<(), u64> {
+        let now = Instant::now();
+        let Ok(mut g) = self.global_login.lock() else {
+            return Ok(());
+        };
+        while let Some(&front) = g.failures.front() {
+            if now.duration_since(front) >= LOGIN_FAIL_WINDOW {
+                g.failures.pop_front();
+            } else {
+                break;
+            }
+        }
+        if g.failures.len() >= GLOBAL_LOGIN_SOFT_LIMIT {
+            if let Some(last) = g.last_attempt {
+                let since = now.duration_since(last);
+                if since < GLOBAL_LOGIN_SLOWDOWN {
+                    return Err(GLOBAL_LOGIN_SLOWDOWN.saturating_sub(since).as_secs().max(1));
+                }
+            }
+        }
+        g.last_attempt = Some(now);
+        Ok(())
+    }
+
+    fn check_ip_login_allowed(&self, ip: IpAddr) -> Result<(), u64> {
         let now = Instant::now();
         let mut map = match self.login_states.lock() {
             Ok(g) => g,
@@ -281,6 +399,12 @@ impl SecurityGuard {
     /// Records a failed login attempt. Returns `true` if the IP is now locked out.
     pub fn record_login_failure(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
+        if let Ok(mut g) = self.global_login.lock() {
+            g.failures.push_back(now);
+            if g.failures.len() > MAX_TRACKED_KEYS {
+                g.failures.pop_front();
+            }
+        }
         let mut map = match self.login_states.lock() {
             Ok(g) => g,
             Err(_) => return false,

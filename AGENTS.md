@@ -20,6 +20,7 @@ Required runtime environment variables:
 - `RUSTCAL_DB=/var/lib/rustcal/rustcal.db`
 - `RUSTCAL_PUBLIC_URL=https://meet.<user-domain>`
 - `RUSTCAL_ADMIN_PASSWORD=<strong-generated-password>` (optional; omit if the user prefers the web `/setup` wizard)
+- `RUSTCAL_TRUSTED_PROXY=cloudflare` behind Cloudflare Tunnel, `xff` behind Caddy/nginx, or `none` when exposed directly (see `DEPLOY.md`)
 
 Verify the deployment is live:
 ```bash

@@ -23,6 +23,7 @@ use crate::db::{
     sanitize_topic_color, sha256_hex, validate_guest_email, validate_public_base_url,
     verify_password, wallpaper_url_from_hash, AppearanceV2Update, AvailabilityRule, BookingError,
     NewBookingRequest, PublicProfileUpdate, Settings, MAX_CALENDAR_SOURCES, TOPIC_COLOR_PRESETS,
+    validate_meeting_slug, MIN_ADMIN_PASSWORD_LEN,
 };
 use crate::favicon::{
     brand_apple_touch_icon_bytes, brand_favicon_ico_bytes, render_slot_pills_favicon_svg,
@@ -39,8 +40,8 @@ use crate::providers::{
 };
 use crate::security::{
     constant_time_eq, derive_admin_csrf_token, derive_cancel_csrf_token, derive_oauth_state,
-    extract_client_ip, issue_booking_form_guard, now_unix_secs, verify_booking_form_guard,
-    verify_oauth_state,
+    extract_client_ip, issue_booking_form_guard, normalize_email_for_rate_limit, now_unix_secs,
+    verify_booking_form_guard, verify_oauth_state,
 };
 use crate::slots::{
     build_month_grid, common_timezones, compute_slots_for_date, parse_tz, prev_next_month,
@@ -50,9 +51,14 @@ use crate::AppState;
 const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
 const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
-const SESSION_COOKIE: &str = "rustcal_session";
+const SESSION_COOKIE_HOST: &str = "__Host-rustcal_session";
+const SESSION_COOKIE_LEGACY: &str = "rustcal_session";
 const OAUTH_STATE_COOKIE: &str = "rustcal_oauth_state";
 const MAX_BOOKING_HORIZON_DAYS: i64 = 120;
+/// Max reschedules per booking per 24 h (each one e-mails guest + host).
+const MAX_RESCHEDULES_PER_DAY: usize = 3;
+/// Global ceiling on validated new guest bookings per hour (all IPs combined).
+const MAX_NEW_BOOKINGS_PER_HOUR: usize = 20;
 const HTML_CSP: &str = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
 
@@ -161,7 +167,7 @@ async fn security_headers_middleware(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let client_ip = extract_client_ip(req.headers(), peer_addr);
+    let client_ip = extract_client_ip(req.headers(), peer_addr, state.security.trusted_proxy);
     let is_https = request_is_https(&state, req.headers());
     req.extensions_mut().insert(ClientIp(client_ip));
 
@@ -227,7 +233,7 @@ async fn admin_csrf_middleware(
         return (StatusCode::FORBIDDEN, "Cross-origin admin request denied").into_response();
     }
 
-    let Some(raw_session) = extract_cookie(req.headers(), SESSION_COOKIE) else {
+    let Some(raw_session) = extract_session_cookie(req.headers()) else {
         return Redirect::to("/admin/login").into_response();
     };
     let valid_session = state
@@ -835,10 +841,10 @@ async fn setup_submit(
             .into_response();
     }
 
-    if form.password.len() < 8 {
+    if form.password.chars().count() < MIN_ADMIN_PASSWORD_LEN {
         return render_html(SetupTemplate {
             asset_v: asset_version(),
-            error: "Password must be at least 8 characters.".to_string(),
+            error: format!("Password must be at least {MIN_ADMIN_PASSWORD_LEN} characters."),
             setup_token: form.setup_token,
             host_name: form.host_name,
             host_email: form.host_email,
@@ -872,10 +878,14 @@ async fn setup_submit(
     }
 
     let password_plain = form.password.clone();
-    let password_hash = match tokio::task::spawn_blocking(move || hash_password(&password_plain)).await
-    {
-        Ok(h) => h,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Hashing error").into_response(),
+    let password_hash = {
+        let Ok(_permit) = state.security.password_hash_permits.acquire().await else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Busy").into_response();
+        };
+        match tokio::task::spawn_blocking(move || hash_password(&password_plain)).await {
+            Ok(h) => h,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Hashing error").into_response(),
+        }
     };
 
     let response_cookie = {
@@ -956,17 +966,37 @@ async fn login_submit(
     Form(form): Form<LoginForm>,
 ) -> Response {
     let ip_str = client_ip.to_string();
+
+    // Login CSRF: refuse cross-site form posts that would sign the victim into an attacker session.
+    let public_base_url = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_settings().ok())
+        .map(|s| s.public_base_url)
+        .unwrap_or_default();
+    if !is_same_origin_request(&headers, &public_base_url) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("csrf_origin_denied", &ip_str, "/admin/login");
+        }
+        return (StatusCode::FORBIDDEN, "Cross-origin login request denied").into_response();
+    }
+
     if let Err(wait_secs) = state.security.check_login_allowed(client_ip) {
         if let Ok(db) = state.db.lock() {
             let _ = db.record_security_audit("admin_login_locked", &ip_str, "/admin/login");
         }
-        let mins = wait_secs.div_ceil(60);
+        let wait_label = if wait_secs < 60 {
+            format!("{wait_secs} second(s)")
+        } else {
+            format!("{} minute(s)", wait_secs.div_ceil(60))
+        };
         return (
             StatusCode::TOO_MANY_REQUESTS,
             render_html(LoginTemplate {
                 asset_v: asset_version(),
                 error: format!(
-                    "Too many failed login attempts. Try again in {mins} minute(s)."
+                    "Too many failed login attempts. Try again in {wait_label}."
                 ),
             }),
         )
@@ -984,12 +1014,18 @@ async fn login_submit(
         }
     };
 
-    // Perform Argon2id verification on blocking threadpool OUTSIDE the SQLite mutex
+    // Perform Argon2id verification on blocking threadpool OUTSIDE the SQLite mutex,
+    // bounded by a global semaphore so login floods cannot exhaust CPU/RAM.
     let pw_check = form.password.clone();
     let hash_for_check = stored_hash.clone();
-    let verified = tokio::task::spawn_blocking(move || verify_password(&pw_check, &hash_for_check))
-        .await
-        .unwrap_or(false);
+    let verified = {
+        let Ok(_permit) = state.security.password_hash_permits.acquire().await else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Busy").into_response();
+        };
+        tokio::task::spawn_blocking(move || verify_password(&pw_check, &hash_for_check))
+            .await
+            .unwrap_or(false)
+    };
 
     if !verified {
         let locked = state.security.record_login_failure(client_ip);
@@ -1051,7 +1087,7 @@ async fn login_submit(
 }
 
 async fn logout_submit(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(tok) = extract_cookie(&headers, SESSION_COOKIE) {
+    if let Some(tok) = extract_session_cookie(&headers) {
         if let Ok(db) = state.db.lock() {
             let _ = db.delete_admin_session(&tok);
         }
@@ -1783,7 +1819,7 @@ fn redirect_book_err(slug: &str, form: &BookForm, err_msg: &str) -> Response {
         ));
     }
     qs.push(format!("err={}", urlencoding::encode(err_msg)));
-    Redirect::to(&format!("/{slug}?{}", qs.join("&"))).into_response()
+    Redirect::to(&format!("/{}?{}", urlencoding::encode(slug), qs.join("&"))).into_response()
 }
 
 async fn guest_book_submit(
@@ -1793,6 +1829,12 @@ async fn guest_book_submit(
     Form(form): Form<BookForm>,
 ) -> Response {
     let ip_str = client_ip.to_string();
+
+    // 0. Reject malformed slugs before anything can echo them into a redirect Location
+    //    (blocks `/%2Fevil.example/book` open redirects and CRLF header panics).
+    if validate_meeting_slug(&slug).ok().as_deref() != Some(slug.as_str()) {
+        return (StatusCode::NOT_FOUND, "Meeting type not found").into_response();
+    }
 
     // 1. Honeypot bot trap
     if !form.website_url.trim().is_empty() {
@@ -1889,6 +1931,22 @@ async fn guest_book_submit(
     }
 
     let (clean_name, clean_email, clean_topic) = if is_reschedule {
+        // Each reschedule re-sends notifications: cap them per booking to stop email amplification.
+        if !state.security.check_rate_limit(
+            "reschedule_token",
+            form.reschedule_token.trim(),
+            MAX_RESCHEDULES_PER_DAY,
+            std::time::Duration::from_secs(24 * 60 * 60),
+        ) {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.record_security_audit("reschedule_rate_limited", &ip_str, &slug);
+            }
+            return redirect_book_err(
+                &slug,
+                &form,
+                "Too many reschedule attempts for this booking. Please try again tomorrow.",
+            );
+        }
         (String::new(), String::new(), String::new())
     } else {
         let name = sanitize_guest_text(&form.guest_name, 120, true);
@@ -1902,7 +1960,7 @@ async fn guest_book_submit(
         let topic = sanitize_guest_text(&form.topic, 1000, false);
         if !state.security.check_rate_limit(
             "book_email",
-            &email.to_ascii_lowercase(),
+            &normalize_email_for_rate_limit(&email),
             3,
             std::time::Duration::from_secs(60 * 60),
         ) {
@@ -1948,6 +2006,15 @@ async fn guest_book_submit(
             else {
                 return (StatusCode::NOT_FOUND, "Booking not found").into_response();
             };
+            // A reschedule must stay within the original meeting type; otherwise the guest could
+            // stretch a short booking to the duration of any other (e.g. unlisted) meeting type.
+            if existing.meeting_slug != meeting.slug {
+                return redirect_book_err(
+                    &slug,
+                    &form,
+                    "This booking can only be rescheduled within its original meeting type.",
+                );
+            }
             Some(existing)
         } else {
             None
@@ -2034,6 +2101,24 @@ async fn guest_book_submit(
             }
             Err(err) => redirect_book_err(&slug, &form, &err.to_string()),
         };
+    }
+
+    // 8. Global ceiling on NEW bookings (all IPs combined) — counted only for fully validated
+    //    submissions, so junk floods cannot lock out real guests, but IP-rotating squatters are slowed.
+    if !state.security.check_rate_limit(
+        "book_global",
+        "all",
+        MAX_NEW_BOOKINGS_PER_HOUR,
+        std::time::Duration::from_secs(60 * 60),
+    ) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.record_security_audit("book_global_rate_limited", &ip_str, &slug);
+        }
+        return redirect_book_err(
+            &slug,
+            &form,
+            "Booking is temporarily paused due to unusually high demand. Please try again later.",
+        );
     }
 
     let provisioned = provision_meeting(
@@ -2340,7 +2425,10 @@ async fn booking_cancel_guest(
             Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "DB lock").into_response(),
         };
         let settings = db.get_settings().ok();
-        let booking = db.cancel_booking_by_manage_token(&manage_token).ok().flatten();
+        let booking = db
+            .cancel_confirmed_booking_by_manage_token(&manage_token)
+            .ok()
+            .flatten();
         let meeting = booking.as_ref().and_then(|b| {
             db.get_meeting_type_by_slug(&b.meeting_slug).ok().flatten()
         });
@@ -3986,7 +4074,7 @@ async fn admin_google_connect(State(state): State<AppState>, headers: HeaderMap)
     if !is_authenticated(&state, &headers) {
         return Redirect::to("/admin/login").into_response();
     }
-    let Some(raw_session) = extract_cookie(&headers, SESSION_COOKIE) else {
+    let Some(raw_session) = extract_session_cookie(&headers) else {
         return Redirect::to("/admin/login").into_response();
     };
     let settings = match state.db.lock().ok().and_then(|db| db.get_settings().ok()) {
@@ -4054,7 +4142,7 @@ async fn admin_google_callback(
         None => return (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response(),
     };
 
-    let raw_session = extract_cookie(&headers, SESSION_COOKIE).unwrap_or_default();
+    let raw_session = extract_session_cookie(&headers).unwrap_or_default();
     let cookie_nonce = extract_cookie(&headers, OAUTH_STATE_COOKIE).unwrap_or_default();
     let query_state = q.state.as_deref().unwrap_or("");
     if !verify_oauth_state(&settings.csrf_secret, &raw_session, &cookie_nonce, query_state) {
@@ -4704,7 +4792,7 @@ async fn admin_mcp_page(State(state): State<AppState>, headers: HeaderMap) -> Re
         )
     };
 
-    let session_hash = extract_cookie(&headers, SESSION_COOKIE)
+    let session_hash = extract_session_cookie(&headers)
         .map(|raw| sha256_hex(&raw))
         .unwrap_or_default();
     let new_token_raw = state
@@ -4831,7 +4919,7 @@ async fn admin_create_mcp_token(
         Some(tok)
     });
     if let Some(tok) = created {
-        if let Some(raw_session) = extract_cookie(&headers, SESSION_COOKIE) {
+        if let Some(raw_session) = extract_session_cookie(&headers) {
             state
                 .security
                 .put_mcp_token_flash(&sha256_hex(&raw_session), tok.raw_token);
@@ -4970,7 +5058,7 @@ pub fn csrf_token_for_session(state: &AppState, raw_session_cookie: &str) -> Str
 }
 
 fn csrf_token_from_headers(csrf_secret: &str, headers: &HeaderMap) -> String {
-    extract_cookie(headers, SESSION_COOKIE)
+    extract_session_cookie(headers)
         .map(|raw| derive_admin_csrf_token(csrf_secret, &raw))
         .unwrap_or_default()
 }
@@ -5112,7 +5200,7 @@ fn render_html<T: Template>(tpl: T) -> Response {
 }
 
 fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
-    let Some(raw) = extract_cookie(headers, SESSION_COOKIE) else {
+    let Some(raw) = extract_session_cookie(headers) else {
         return false;
     };
     state
@@ -5121,6 +5209,11 @@ fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
         .ok()
         .and_then(|db| db.validate_admin_session(&raw).ok())
         .unwrap_or(false)
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    extract_cookie(headers, SESSION_COOKIE_HOST)
+        .or_else(|| extract_cookie(headers, SESSION_COOKIE_LEGACY))
 }
 
 fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -5135,10 +5228,15 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 fn set_session_cookie(resp: &mut Response, token: &str, is_https: bool) {
-    let secure_attr = if is_https { "; Secure" } else { "" };
-    let cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600{secure_attr}"
-    );
+    // Use RFC 6265bis `__Host-` prefix over HTTPS (`Secure`, `Path=/`, no `Domain`) while keeping
+    // `SameSite=Lax` so Google OAuth top-level redirects to `/admin/google/callback` stay signed in.
+    let cookie = if is_https {
+        format!(
+            "{SESSION_COOKIE_HOST}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600; Secure"
+        )
+    } else {
+        format!("{SESSION_COOKIE_LEGACY}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600")
+    };
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().append(SET_COOKIE, val);
     }
@@ -5146,10 +5244,18 @@ fn set_session_cookie(resp: &mut Response, token: &str, is_https: bool) {
 
 fn clear_session_cookie(resp: &mut Response, is_https: bool) {
     let secure_attr = if is_https { "; Secure" } else { "" };
-    let cookie = format!(
-        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}"
+    if is_https {
+        let host_clear = format!(
+            "{SESSION_COOKIE_HOST}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure"
+        );
+        if let Ok(val) = HeaderValue::from_str(&host_clear) {
+            resp.headers_mut().append(SET_COOKIE, val);
+        }
+    }
+    let legacy_clear = format!(
+        "{SESSION_COOKIE_LEGACY}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}"
     );
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
+    if let Ok(val) = HeaderValue::from_str(&legacy_clear) {
         resp.headers_mut().append(SET_COOKIE, val);
     }
 }

@@ -467,7 +467,8 @@ impl Database {
 
             CREATE TABLE IF NOT EXISTS admin_sessions (
                 token_hash TEXT PRIMARY KEY,
-                expires_at TEXT NOT NULL
+                expires_at TEXT NOT NULL,
+                last_active_at TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS outbound_audit (
@@ -524,9 +525,17 @@ impl Database {
             "ALTER TABLE meeting_types ADD COLUMN topic_color TEXT NOT NULL DEFAULT '#F97316'",
             "ALTER TABLE meeting_types ADD COLUMN show_on_directory INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE calendar_sources ADD COLUMN oauth_scopes TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE admin_sessions ADD COLUMN last_active_at TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = self.conn.execute(ddl, []);
         }
+
+        // Backfill sliding idle timestamp for any pre-existing sessions
+        let backfill_now = Utc::now().to_rfc3339();
+        let _ = self.conn.execute(
+            "UPDATE admin_sessions SET last_active_at = ?1 WHERE last_active_at = ''",
+            params![backfill_now],
+        );
 
         // Ensure persistent per-instance HMAC secret for CSRF & OAuth state tokens
         let current_csrf_secret: String = self
@@ -1291,36 +1300,82 @@ impl Database {
     pub fn create_admin_session(&self) -> rusqlite::Result<String> {
         let raw = random_hex(32);
         let hash = sha256_hex(&raw);
-        let expires = (Utc::now() + Duration::days(14)).to_rfc3339();
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let expires = (now + Duration::days(14)).to_rfc3339();
         self.conn.execute(
-            "INSERT INTO admin_sessions (token_hash, expires_at) VALUES (?1, ?2)",
-            params![hash, expires],
+            "INSERT INTO admin_sessions (token_hash, expires_at, last_active_at) VALUES (?1, ?2, ?3)",
+            params![hash, expires, now_iso],
         )?;
         Ok(raw)
     }
 
     pub fn validate_admin_session(&self, raw_cookie: &str) -> rusqlite::Result<bool> {
+        self.validate_admin_session_at(raw_cookie, Utc::now())
+    }
+
+    pub fn validate_admin_session_at(
+        &self,
+        raw_cookie: &str,
+        now: DateTime<Utc>,
+    ) -> rusqlite::Result<bool> {
         let hash = sha256_hex(raw_cookie);
-        let expires: Option<String> = self
+        let row: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT expires_at FROM admin_sessions WHERE token_hash = ?1",
+                "SELECT expires_at, last_active_at FROM admin_sessions WHERE token_hash = ?1",
                 params![hash],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        match expires {
-            Some(ts) => {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(&ts) {
-                    if dt.with_timezone(&Utc) > Utc::now() {
-                        return Ok(true);
+        match row {
+            Some((exp_ts, last_ts)) => {
+                let not_expired = DateTime::parse_from_rfc3339(&exp_ts)
+                    .map(|dt| dt.with_timezone(&Utc) > now)
+                    .unwrap_or(false);
+                if !not_expired {
+                    let _ = self.conn.execute(
+                        "DELETE FROM admin_sessions WHERE token_hash = ?1",
+                        params![hash],
+                    );
+                    return Ok(false);
+                }
+
+                let mut needs_touch = false;
+                if last_ts.trim().is_empty() {
+                    needs_touch = true;
+                } else {
+                    match DateTime::parse_from_rfc3339(&last_ts) {
+                        Ok(dt) => {
+                            let idle = now.signed_duration_since(dt.with_timezone(&Utc));
+                            if idle > Duration::hours(ADMIN_SESSION_IDLE_HOURS) {
+                                let _ = self.conn.execute(
+                                    "DELETE FROM admin_sessions WHERE token_hash = ?1",
+                                    params![hash],
+                                );
+                                return Ok(false);
+                            }
+                            if idle >= Duration::seconds(60) {
+                                needs_touch = true;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = self.conn.execute(
+                                "DELETE FROM admin_sessions WHERE token_hash = ?1",
+                                params![hash],
+                            );
+                            return Ok(false);
+                        }
                     }
                 }
-                let _ = self.conn.execute(
-                    "DELETE FROM admin_sessions WHERE token_hash = ?1",
-                    params![hash],
-                );
-                Ok(false)
+
+                if needs_touch {
+                    let _ = self.conn.execute(
+                        "UPDATE admin_sessions SET last_active_at = ?1 WHERE token_hash = ?2",
+                        params![now.to_rfc3339(), hash],
+                    );
+                }
+                Ok(true)
             }
             None => Ok(false),
         }
@@ -1336,10 +1391,12 @@ impl Database {
     }
 
     pub fn cleanup_expired_admin_sessions(&self) -> rusqlite::Result<()> {
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let idle_cutoff = (now - Duration::hours(ADMIN_SESSION_IDLE_HOURS)).to_rfc3339();
         self.conn.execute(
-            "DELETE FROM admin_sessions WHERE expires_at <= ?1",
-            params![now],
+            "DELETE FROM admin_sessions WHERE expires_at <= ?1 OR (last_active_at != '' AND last_active_at <= ?2)",
+            params![now_iso, idle_cutoff],
         )?;
         Ok(())
     }
@@ -2807,6 +2864,20 @@ impl Database {
             .ok_or(BookingError::NotFound)
     }
 
+    /// Cancels a booking only if it is still `confirmed`. Returns the booking when the status
+    /// actually changed, `None` otherwise (unknown token or already cancelled), so callers can
+    /// avoid re-sending cancellation notifications on repeated requests.
+    pub fn cancel_confirmed_booking_by_manage_token(&self, token: &str) -> rusqlite::Result<Option<Booking>> {
+        let changed = self.conn.execute(
+            "UPDATE bookings SET status = 'cancelled' WHERE manage_token = ?1 AND status = 'confirmed'",
+            params![token],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_booking_by_manage_token(token)
+    }
+
     pub fn cancel_booking_by_manage_token(&self, token: &str) -> rusqlite::Result<Option<Booking>> {
         let booking = self.get_booking_by_manage_token(token)?;
         if let Some(ref b) = booking {
@@ -3387,6 +3458,11 @@ pub fn sha256_hex(input: &str) -> String {
     hasher.update(input.as_bytes());
     hex::encode(hasher.finalize())
 }
+
+/// Minimum admin password length enforced by `/setup` (and warned about for env bootstrap).
+pub const MIN_ADMIN_PASSWORD_LEN: usize = 12;
+/// Sliding inactivity timeout for admin sessions (absolute max lifetime remains 14 days).
+pub const ADMIN_SESSION_IDLE_HOURS: i64 = 24;
 
 pub fn hash_password(password: &str) -> String {
     let salt = SaltString::generate(&mut OsRng);

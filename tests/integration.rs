@@ -1941,7 +1941,8 @@ fn turnstile_siteverify_response_and_hostname_allowlist_validation() {
 #[tokio::test]
 async fn security_http_controls_setup_lockout_csrf_headers_mcp_flash_and_turnstile_booking() {
     let db = Database::open_in_memory().expect("in-memory db");
-    let state = AppState::new(db);
+    // Tests simulate distinct clients via CF-Connecting-IP, as behind a Cloudflare Tunnel.
+    let state = AppState::with_trusted_proxy(db, rustcal::security::TrustedProxy::Cloudflare);
     let setup_token = state.security.setup_token.clone();
 
     let app = rustcal::web::router(state.clone());
@@ -2001,6 +2002,10 @@ async fn security_http_controls_setup_lockout_csrf_headers_mcp_flash_and_turnsti
         .unwrap()
         .to_string();
     assert!(
+        set_cookie.starts_with("__Host-rustcal_session="),
+        "HTTPS public_base_url must set __Host-rustcal_session cookie: {set_cookie}"
+    );
+    assert!(
         set_cookie.contains("Secure"),
         "HTTPS public_base_url must set Secure cookie flag: {set_cookie}"
     );
@@ -2008,10 +2013,10 @@ async fn security_http_controls_setup_lockout_csrf_headers_mcp_flash_and_turnsti
         .split(';')
         .next()
         .unwrap()
-        .strip_prefix("rustcal_session=")
+        .strip_prefix("__Host-rustcal_session=")
         .unwrap()
         .to_string();
-    let cookie_hdr = format!("rustcal_session={session_tok}");
+    let cookie_hdr = format!("__Host-rustcal_session={session_tok}");
     let csrf_tok = rustcal::web::csrf_token_for_session(&state, &session_tok);
 
     // 2. Login brute-force lockout after 5 failures blocks even the real password (429)

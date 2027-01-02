@@ -4,7 +4,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use rustcal::db::Database;
+use rustcal::db::{Database, MIN_ADMIN_PASSWORD_LEN};
+use rustcal::security::TrustedProxy;
 use rustcal::{mcp, web, AppState};
 
 #[derive(Parser, Debug)]
@@ -52,6 +53,10 @@ struct Cli {
     /// Optional comma-separated allowed hostnames for Cloudflare Turnstile siteverify
     #[arg(long, env = "RUSTCAL_TURNSTILE_HOSTNAMES")]
     turnstile_hostnames: Option<String>,
+
+    /// Reverse proxy trust for client IPs: none | cloudflare | xff | xff:<hops>
+    #[arg(long, env = "RUSTCAL_TRUSTED_PROXY", default_value = "none")]
+    trusted_proxy: String,
 }
 
 #[derive(Subcommand, Debug)]
@@ -76,6 +81,9 @@ enum Commands {
         turnstile_secret_key: Option<String>,
         #[arg(long, env = "RUSTCAL_TURNSTILE_HOSTNAMES")]
         turnstile_hostnames: Option<String>,
+        /// Reverse proxy trust for client IPs: none | cloudflare | xff | xff:<hops>
+        #[arg(long, env = "RUSTCAL_TRUSTED_PROXY", default_value = "none")]
+        trusted_proxy: String,
     },
     /// Run the MCP server over stdio (for local Claude Desktop / Cursor / Antigravity)
     Mcp {
@@ -120,6 +128,7 @@ async fn main() {
             turnstile_site_key,
             turnstile_secret_key,
             turnstile_hostnames,
+            trusted_proxy,
         }) => {
             run_serve(
                 bind,
@@ -131,6 +140,7 @@ async fn main() {
                 turnstile_site_key,
                 turnstile_secret_key,
                 turnstile_hostnames,
+                trusted_proxy,
             )
             .await
         }
@@ -145,6 +155,7 @@ async fn main() {
                 cli.turnstile_site_key,
                 cli.turnstile_secret_key,
                 cli.turnstile_hostnames,
+                cli.trusted_proxy,
             )
             .await
         }
@@ -188,7 +199,12 @@ async fn run_serve(
     turnstile_site_key: Option<String>,
     turnstile_secret_key: Option<String>,
     turnstile_hostnames: Option<String>,
+    trusted_proxy: String,
 ) {
+    let proxy_mode: TrustedProxy = trusted_proxy.parse().unwrap_or_else(|err: String| {
+        eprintln!("rustcal: {err}");
+        std::process::exit(2);
+    });
     let database = Database::open(&db_path).expect("failed to open SQLite database");
     let clean_url = public_url.trim_end_matches('/').to_string();
     database
@@ -202,6 +218,11 @@ async fn run_serve(
     }
 
     if let Some(password) = admin_password.filter(|p| !p.trim().is_empty()) {
+        if password.chars().count() < MIN_ADMIN_PASSWORD_LEN {
+            eprintln!(
+                "WARNING: RUSTCAL_ADMIN_PASSWORD is shorter than {MIN_ADMIN_PASSWORD_LEN} characters. Use a longer random password."
+            );
+        }
         database
             .bootstrap_admin_password(&password)
             .expect("failed to bootstrap admin password");
@@ -220,8 +241,12 @@ async fn run_serve(
         .get_settings()
         .map(|s| s.initialized)
         .unwrap_or(false);
+    let turnstile_on = database
+        .get_settings()
+        .map(|s| s.turnstile_active())
+        .unwrap_or(false);
 
-    let state = AppState::new(database);
+    let state = AppState::with_trusted_proxy(database, proxy_mode);
     let setup_token = state.security.setup_token.clone();
     let app = web::router(state);
 
@@ -236,6 +261,12 @@ async fn run_serve(
         db_path.display(),
         clean_url
     );
+    eprintln!("Client IP source (RUSTCAL_TRUSTED_PROXY): {proxy_mode:?}");
+    if clean_url.starts_with("https://") && !turnstile_on {
+        eprintln!(
+            "WARNING: Cloudflare Turnstile is disabled. Public booking pages rely only on rate limits and a honeypot; enable Turnstile in /admin/calendars."
+        );
+    }
     if !is_initialized {
         eprintln!(
             "First-run setup is locked with a one-time token:\n  Token: {setup_token}\n  URL:   {clean_url}/setup?token={setup_token}"
