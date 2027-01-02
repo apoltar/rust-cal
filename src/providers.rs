@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use base64_mini::{encode_base64, encode_base64url_nopad};
 use chrono::{DateTime, Duration, Utc};
+use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde_json::json;
@@ -660,6 +661,70 @@ pub fn resolve_notification_recipients_with_write_target(
     recipients
 }
 
+/// Selects which recipients RustCal itself should email (Resend / SMTP / Gmail OAuth).
+/// When Google Calendar (`sendUpdates=all`) already emailed the guest, RustCal skips the guest so
+/// they never receive two conflicting `.ics` invites with different UIDs.
+pub fn select_rustcal_email_targets(
+    recipients: &[String],
+    owner_email: &str,
+    write_target_email: &str,
+    google_emailed_guest: bool,
+    is_gmail_oauth_fallback: bool,
+) -> Vec<String> {
+    if !google_emailed_guest {
+        return recipients.to_vec();
+    }
+    let owner = owner_email.trim();
+    if owner.is_empty() {
+        return Vec::new();
+    }
+    let wt = write_target_email.trim();
+    if is_gmail_oauth_fallback && !wt.is_empty() && !owner.eq_ignore_ascii_case(wt) {
+        // Google Calendar already invited external owner_email as an attendee on the event.
+        return Vec::new();
+    }
+    vec![owner.to_string()]
+}
+
+/// Computes the proper `Reply-To` address per recipient:
+/// - Owner alerts get `Reply-To: <guest>` so hitting Reply emails the guest.
+/// - Guest emails get `Reply-To: <owner>` so hitting Reply emails the host (never guest-to-guest).
+pub fn reply_to_for_recipient<'a>(
+    recipient: &str,
+    owner_email: &'a str,
+    guest_email: &'a str,
+) -> Option<&'a str> {
+    let rec = recipient.trim();
+    let owner = owner_email.trim();
+    let guest = guest_email.trim();
+    if !owner.is_empty() && rec.eq_ignore_ascii_case(owner) {
+        if !guest.is_empty() && !guest.eq_ignore_ascii_case(rec) {
+            Some(guest)
+        } else {
+            None
+        }
+    } else if !owner.is_empty() && !owner.eq_ignore_ascii_case(rec) {
+        Some(owner)
+    } else {
+        None
+    }
+}
+
+/// Decides whether to attach RustCal's `.ics` file to an email.
+/// When Google Calendar already created the native event directly on `write_target_email`,
+/// omitting the separate `RC-...` `.ics` from the owner's alert avoids a duplicate calendar entry.
+pub fn should_attach_ics(
+    recipient: &str,
+    write_target_email: &str,
+    google_emailed_guest: bool,
+) -> bool {
+    if !google_emailed_guest {
+        return true;
+    }
+    let wt = write_target_email.trim();
+    wt.is_empty() || !recipient.trim().eq_ignore_ascii_case(wt)
+}
+
 pub fn ics_mime_type(cancelled: bool) -> &'static str {
     if cancelled {
         "text/calendar; method=CANCEL; charset=utf-8"
@@ -668,7 +733,69 @@ pub fn ics_mime_type(cancelled: bool) -> &'static str {
     }
 }
 
-/// Builds a standards-compliant RFC 5322 email message with optional `Reply-To` and `.ics` attachment.
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Minimal, zero-tracker HTML rendering of a plain-text booking notification for `multipart/alternative`.
+fn render_plain_as_clean_html(text_body: &str) -> String {
+    let mut lines_html = String::new();
+    for line in text_body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            lines_html.push_str("<div style=\"height:10px;\"></div>");
+            continue;
+        }
+        let mut rendered_line = String::new();
+        for (i, token) in line.split(' ').enumerate() {
+            if i > 0 {
+                rendered_line.push(' ');
+            }
+            if (token.starts_with("https://") || token.starts_with("http://")) && token.len() > 10 {
+                let esc = escape_html_text(token);
+                rendered_line.push_str(&format!(
+                    "<a href=\"{esc}\" style=\"color:#903f00;\">{esc}</a>"
+                ));
+            } else {
+                rendered_line.push_str(&escape_html_text(token));
+            }
+        }
+        lines_html.push_str(&format!("<p style=\"margin:0 0 6px;\">{rendered_line}</p>"));
+    }
+    format!(
+        "<!DOCTYPE html><html><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;line-height:1.5;color:#111827;\">{lines_html}</body></html>"
+    )
+}
+
+fn sender_message_id_domain(from: &Mailbox) -> String {
+    let dom = from.email.domain().trim().to_ascii_lowercase();
+    if dom.contains('.')
+        && !dom.starts_with('.')
+        && !dom.ends_with('.')
+        && dom
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        dom
+    } else {
+        "rustcal.invalid".to_string()
+    }
+}
+
+/// Builds a standards-compliant RFC 5322 email message with explicit sender-domain `Message-ID`,
+/// optional `Reply-To`, `multipart/alternative` (`text/plain` + `text/html` + inline iMIP `text/calendar`),
+/// and downloadable `invite.ics` attachment.
 pub fn build_rfc5322_notification_email(
     from_addr: &str,
     to_addr: &str,
@@ -684,28 +811,45 @@ pub fn build_rfc5322_notification_email(
         .parse()
         .map_err(|e| format!("invalid recipient address: {e}"))?;
 
-    let mut builder = Message::builder().from(from).to(to).subject(subject);
+    let msg_domain = sender_message_id_domain(&from);
+    let msg_id = format!("<{}.{}@{msg_domain}>", Utc::now().timestamp_millis(), random_hex(8));
+
+    let mut builder = Message::builder()
+        .from(from)
+        .to(to)
+        .subject(subject)
+        .message_id(Some(msg_id));
     if let Some(rt) = reply_to_addr.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(mb) = rt.parse::<Mailbox>() {
             builder = builder.reply_to(mb);
         }
     }
 
+    let html_body = render_plain_as_clean_html(text_body);
+
     if let Some((ics_content, ics_ct)) = ics_opt {
+        let cal_ct: ContentType = ics_ct.parse().map_err(|e| format!("invalid ics mime: {e}"))?;
+        let cal_inline = SinglePart::builder()
+            .header(cal_ct)
+            .body(ics_content.to_string());
+        let alt = MultiPart::alternative()
+            .singlepart(SinglePart::plain(text_body.to_string()))
+            .singlepart(SinglePart::html(html_body))
+            .singlepart(cal_inline);
         let attachment = Attachment::new("invite.ics".to_string()).body(
             ics_content.to_string(),
-            ics_ct.parse().expect("valid content type"),
+            "application/ics".parse().expect("valid application/ics"),
         );
         builder
-            .multipart(
-                MultiPart::mixed()
-                    .singlepart(SinglePart::plain(text_body.to_string()))
-                    .singlepart(attachment),
-            )
+            .multipart(MultiPart::mixed().multipart(alt).singlepart(attachment))
             .map_err(|e| e.to_string())
     } else {
         builder
-            .singlepart(SinglePart::plain(text_body.to_string()))
+            .multipart(
+                MultiPart::alternative()
+                    .singlepart(SinglePart::plain(text_body.to_string()))
+                    .singlepart(SinglePart::html(html_body)),
+            )
             .map_err(|e| e.to_string())
     }
 }
@@ -929,49 +1073,70 @@ pub async fn dispatch_notifications(
     let owner_email = effective_owner_email(&settings, wt_email_opt);
     let recipients =
         resolve_notification_recipients_with_write_target(&settings, wt_email_opt, &booking.guest_email);
+    let google_emailed_guest = settings.google_write_sync && booking.google_event_id.is_some();
 
-    // 1. Resend HTTP API (sends to both invitee and owner)
+    // 1. Resend HTTP API (per-recipient so Reply-To and .ics attachment match each recipient)
     if !settings.resend_api_key.is_empty() && !recipients.is_empty() {
         let from = if settings.smtp_from.is_empty() {
             "RustCal <onboarding@resend.dev>".to_string()
         } else {
             settings.smtp_from.clone()
         };
-        let payload = json!({
-            "from": from,
-            "to": recipients,
-            "reply_to": booking.guest_email,
-            "subject": subject,
-            "text": text_body,
-            "attachments": [{
-                "filename": "invite.ics",
-                "content": encode_base64(ics_content.as_bytes()),
-                "content_type": ics_ct
-            }]
-        });
-        if let Ok((status, _, host)) = state
-            .outbound
-            .post_json(
-                "https://api.resend.com/emails",
-                &settings,
-                Some(&settings.resend_api_key),
-                &payload,
-                "resend_email",
-            )
-            .await
-        {
-            if let Ok(db) = state.db.lock() {
-                let _ = db.record_outbound_audit(&host, "resend_email", true, status);
+        let html_body = render_plain_as_clean_html(&text_body);
+        let targets = select_rustcal_email_targets(
+            &recipients,
+            &owner_email,
+            &wt_email,
+            google_emailed_guest,
+            false,
+        );
+        for addr in &targets {
+            let mut payload = json!({
+                "from": from,
+                "to": [addr],
+                "subject": subject,
+                "text": text_body,
+                "html": html_body,
+            });
+            if let Some(rt) = reply_to_for_recipient(addr, &owner_email, &booking.guest_email) {
+                payload["reply_to"] = json!(rt);
+            }
+            if should_attach_ics(addr, &wt_email, google_emailed_guest) {
+                payload["attachments"] = json!([{
+                    "filename": "invite.ics",
+                    "content": encode_base64(ics_content.as_bytes()),
+                    "content_type": ics_ct
+                }]);
+            }
+            if let Ok((status, _, host)) = state
+                .outbound
+                .post_json(
+                    "https://api.resend.com/emails",
+                    &settings,
+                    Some(&settings.resend_api_key),
+                    &payload,
+                    "resend_email",
+                )
+                .await
+            {
+                if let Ok(db) = state.db.lock() {
+                    let _ = db.record_outbound_audit(&host, "resend_email", true, status);
+                }
             }
         }
     } else if !settings.smtp_url.is_empty() {
-        // 2. Standard SMTP (e.g. Gmail App Password / Fastmail) — sends to both invitee and owner
-        for addr in &recipients {
-            let reply_to = if addr.eq_ignore_ascii_case(&owner_email) {
-                Some(booking.guest_email.as_str())
-            } else {
-                None
-            };
+        // 2. Standard SMTP (e.g. Gmail App Password / Fastmail)
+        let targets = select_rustcal_email_targets(
+            &recipients,
+            &owner_email,
+            &wt_email,
+            google_emailed_guest,
+            false,
+        );
+        for addr in &targets {
+            let reply_to = reply_to_for_recipient(addr, &owner_email, &booking.guest_email);
+            let ics_part = should_attach_ics(addr, &wt_email, google_emailed_guest)
+                .then_some((ics_content.as_str(), ics_ct));
             let _ = send_smtp_invite(
                 &state,
                 &settings,
@@ -980,7 +1145,7 @@ pub async fn dispatch_notifications(
                 reply_to,
                 &subject,
                 &text_body,
-                Some((&ics_content, ics_ct)),
+                ics_part,
             )
             .await;
         }
@@ -991,25 +1156,18 @@ pub async fn dispatch_notifications(
         // 2b. Native Gmail API delivery using the connected Google OAuth account.
         // Google Calendar `sendUpdates=all` emails external guests (and external owner emails),
         // but silently skips emailing the calendar organizer themselves.
-        let google_emailed_guest = settings.google_write_sync && booking.google_event_id.is_some();
-        let gmail_targets: Vec<String> = if google_emailed_guest {
-            if !owner_email.is_empty()
-                && (wt_email.trim().is_empty() || owner_email.eq_ignore_ascii_case(&wt_email))
-            {
-                vec![owner_email.clone()]
-            } else {
-                Vec::new()
-            }
-        } else {
-            recipients.clone()
-        };
+        let gmail_targets = select_rustcal_email_targets(
+            &recipients,
+            &owner_email,
+            &wt_email,
+            google_emailed_guest,
+            true,
+        );
 
         for addr in gmail_targets {
-            let reply_to = if addr.eq_ignore_ascii_case(&owner_email) {
-                Some(booking.guest_email.as_str())
-            } else {
-                None
-            };
+            let reply_to = reply_to_for_recipient(&addr, &owner_email, &booking.guest_email);
+            let ics_part = should_attach_ics(&addr, &wt_email, google_emailed_guest)
+                .then_some((ics_content.as_str(), ics_ct));
             if let Err(err) = send_gmail_api_email(
                 &state,
                 &settings,
@@ -1020,7 +1178,7 @@ pub async fn dispatch_notifications(
                 reply_to,
                 &subject,
                 &text_body,
-                Some((&ics_content, ics_ct)),
+                ics_part,
             )
             .await
             {

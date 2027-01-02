@@ -10,6 +10,45 @@ use crate::db::{Booking, MeetingType, Settings};
 const MAX_RRULE_PERIODS: usize = 25_000;
 const MAX_ICS_VEVENTS: usize = 2_500;
 
+/// Extracts a valid RFC 5545 domain for `UID` and `ORGANIZER` fallback from `public_base_url`
+/// (preferring a real public hostname with a dot over IPs/localhost), falling back to the owner's
+/// email domain before `rustcal.local`.
+pub fn ics_domain_from_settings(settings: &Settings) -> String {
+    let valid_domain = |raw: &str| -> Option<String> {
+        let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty()
+            || !host.contains('.')
+            || host == "localhost"
+            || host.ends_with(".localhost")
+            || host.parse::<std::net::IpAddr>().is_ok()
+        {
+            return None;
+        }
+        let clean = sanitize_ics_mailto(&host);
+        if clean.contains('.') && !clean.starts_with('.') && !clean.ends_with('.') {
+            Some(clean)
+        } else {
+            None
+        }
+    };
+
+    if let Ok(parsed) = reqwest::Url::parse(settings.public_base_url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            if let Some(d) = valid_domain(host) {
+                return d;
+            }
+        }
+    }
+    for email in [&settings.host_email, &settings.google_account_email] {
+        if let Some((_, dom)) = email.trim().rsplit_once('@') {
+            if let Some(d) = valid_domain(dom) {
+                return d;
+            }
+        }
+    }
+    "rustcal.local".to_string()
+}
+
 pub fn generate_booking_ics(
     booking: &Booking,
     meeting: &MeetingType,
@@ -19,7 +58,8 @@ pub fn generate_booking_ics(
     let method = if cancelled { "CANCEL" } else { "REQUEST" };
     let status = if cancelled { "CANCELLED" } else { "CONFIRMED" };
     let safe_ref = sanitize_ics_mailto(&booking.reference);
-    let uid = format!("{safe_ref}@rustcal");
+    let ics_domain = ics_domain_from_settings(settings);
+    let uid = format!("{safe_ref}@{ics_domain}");
     let dtstamp = Utc::now().format("%Y%m%dT%H%M%SZ");
     let dtstart = booking.start_utc.format("%Y%m%dT%H%M%SZ");
     let dtend = booking.end_utc.format("%Y%m%dT%H%M%SZ");
@@ -40,10 +80,12 @@ pub fn generate_booking_ics(
     desc.push_str(&format!("\\nManage: {}", escape_ics(&manage_url)));
 
     let location = escape_ics(&booking.video_url);
-    let organizer_email = if settings.host_email.is_empty() {
-        "noreply@rustcal.local".to_string()
-    } else {
+    let organizer_email = if !settings.host_email.trim().is_empty() {
         sanitize_ics_mailto(&settings.host_email)
+    } else if !settings.google_account_email.trim().is_empty() {
+        sanitize_ics_mailto(&settings.google_account_email)
+    } else {
+        format!("noreply@{ics_domain}")
     };
     let attendee_email = sanitize_ics_mailto(&booking.guest_email);
 
