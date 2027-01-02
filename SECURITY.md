@@ -22,8 +22,9 @@ RustCal is engineered so your coding agent (or a human reviewer) can read **100%
 6. **Bot Protection (Cloudflare Turnstile + Defense in Depth) & Schedule Integrity:**
    - Guest slot bookings (`POST /:slug/book`) support **Cloudflare Turnstile** with canonical server-side Siteverify (`https://challenges.cloudflare.com/turnstile/v0/siteverify`) enforcing `success == true`, `action == "book"`, exact hostname allowlist matching (stripping `localhost`/`127.0.0.1` in production HTTPS), and single-use replay prevention.
    - Defense-in-depth layers run even without Turnstile: offscreen honeypot, stateless HMAC-signed `form_guard` token, per-IP and per-email rate limits, strict `lettre::Address` email validation + input length bounds, single-flight external calendar sync deduplication, and authoritative schedule/horizon verification against `compute_slots_for_date` inside `BEGIN IMMEDIATE` SQLite transactions (enforcing `daily_cap` in the host's local timezone for both new bookings and reschedules).
-   - Generated `.ics` invites sanitize and escape CRLF/property injection across all fields.
-7. **DNS-Pinned Outbound Network Guard (`src/outbound.rs`):** Every outbound HTTP request goes through `OutboundClient`, which requires HTTPS, disables blind HTTP redirects (validating up to 3 HTTPS hops on `.ics` feeds), resolves and pins public IPs before connecting to user `.ics` hosts (blocking DNS rebinding, IPv4/IPv6 loopback/private/ULA/link-local/CGNAT and IPv4-mapped IPv6 like `::ffff:127.0.0.1`), enforces a 2 MB response body cap, validates SMTP hosts before connecting, restricts calls strictly to `api.resend.com`, `api.telegram.org`, `oauth2.googleapis.com`, `www.googleapis.com`, `gmail.googleapis.com`, `challenges.cloudflare.com`, and the owner's configured `.ics` hosts, and logs events to `outbound_audit` and `security_audit`.
+   - Generated `.ics` invites sanitize and escape CRLF/property injection across all fields and use a domain-qualified RFC 5545 `UID` (`RC-...@<public-domain>`). Outbound emails set an explicit sender-domain `Message-ID`, use iMIP `multipart/alternative` (`text/plain` + clean zero-tracker `text/html` + inline `text/calendar`), assign per-recipient `Reply-To`, and deduplicate guest invites when Google Calendar `sendUpdates=all` is active.
+7. **DNS-Pinned Outbound Network Guard (`src/outbound.rs`):** Every outbound HTTP request goes through `OutboundClient`, which requires HTTPS, disables blind HTTP redirects (validating up to 3 HTTPS hops on `.ics` feeds), resolves and pins public IPs before connecting to user `.ics` hosts (blocking DNS rebinding, IPv4/IPv6 loopback/private/ULA/link-local/CGNAT, `192.0.0.0/24`, IPv4-mapped IPv6 like `::ffff:127.0.0.1`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, and Teredo `2001:0::/32`), enforces a 2 MB response body cap, validates SMTP hosts before connecting, restricts calls strictly to `api.resend.com`, `api.telegram.org`, `oauth2.googleapis.com`, `www.googleapis.com`, `gmail.googleapis.com`, `challenges.cloudflare.com`, and the owner's configured `.ics` hosts, and logs events to `outbound_audit` and `security_audit`.
+8. **Secrets at Rest:** Admin passwords (Argon2id), session cookies (SHA-256), and MCP tokens (SHA-256) are stored strictly as one-way hashes. Outbound integration credentials (Google OAuth refresh tokens, Resend/SMTP/Telegram/Turnstile keys) are stored in `rustcal.db` (enforced mode `0600` on Unix) so the binary can call those services — protect database backups with `0600` permissions or encryption.
 
 ## Complete Source Map
 
@@ -38,7 +39,10 @@ RustCal is engineered so your coding agent (or a human reviewer) can read **100%
 | `src/slots.rs` | Timezone-aware slot calculation, buffers, daily cap, evening overrides |
 | `src/providers.rs` | Hybrid Simple ↔ Advanced calendar/video/notification adapters + Turnstile Siteverify |
 | `src/mcp.rs` | Native MCP JSON-RPC 2.0 server (`stdio` and Streamable HTTP `/mcp`) |
-| `src/web.rs` | Axum HTTP routes, security headers & CSRF middleware, session auth, Askama SSR view models |
+| `src/web.rs` | Axum HTTP routes, security headers & CSRF middleware, `__Host-` session auth, Askama SSR view models |
+| `tests/integration.rs` | End-to-end HTTP, slot engine, multi-calendar, Turnstile, and MCP integration suite |
+| `tests/security_hardening.rs` | Regression tests for proxy IP trust, brute-force throttle, redirects, reschedule/cancel abuse, `__Host-` sessions & 24h idle timeout, and SSRF |
+| `tests/email_deliverability.rs` | Tests for sender-domain `Message-ID`, iMIP `multipart/alternative`, domain `.ics` `UID`, and Google Calendar invite deduplication |
 
 ## 2-Minute Agent Audit Checklist
 

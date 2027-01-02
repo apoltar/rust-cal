@@ -104,6 +104,38 @@ Login lockout and all anti-abuse rate limits are keyed by client IP. Forwarding 
 
 Even with IP spoofing, RustCal adds a global brake: after 10 failed admin logins in 15 minutes from any IPs, login attempts are limited to one every 5 seconds.
 
+## Environment Variables Reference
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `RUSTCAL_BIND` | `127.0.0.1:3000` | Listen address (`0.0.0.0:3000` inside Docker) |
+| `RUSTCAL_DB` | `./rustcal.db` | Path to SQLite WAL database (auto-migrates on startup, mode `0600`) |
+| `RUSTCAL_PUBLIC_URL` | `http://127.0.0.1:3000` | Canonical public URL for booking links, OAuth callbacks, and `.ics` `UID` domain |
+| `RUSTCAL_TRUSTED_PROXY` | `none` | Client IP trust mode: `none`, `cloudflare`, `xff`, or `xff:<1-10>` |
+| `RUSTCAL_ADMIN_PASSWORD` | *(unset)* | Headless bootstrap password (min 12 chars recommended; omit to use one-time `/setup` token) |
+| `RUSTCAL_HOST_NAME` | *(unset)* | Optional host display name for headless bootstrap |
+| `RUSTCAL_HOST_EMAIL` | *(unset)* | Optional owner notification email for headless bootstrap |
+| `RUSTCAL_TURNSTILE_SITE_KEY` | *(unset)* | Cloudflare Turnstile site key (fallback env: `TURNSTILE_SITE_KEY`) |
+| `RUSTCAL_TURNSTILE_SECRET` | *(unset)* | Cloudflare Turnstile secret key (fallback env: `TURNSTILE_SECRET`) |
+| `RUSTCAL_TURNSTILE_HOSTNAMES` | *(derived from public URL)* | Comma-separated allowed hostnames for Turnstile Siteverify (fallback: `TURNSTILE_HOSTNAMES`) |
+
+## Google Calendar + Gmail OAuth & Email Deliverability
+
+### 1. Google Cloud Console Setup (Advanced Mode)
+When creating an OAuth 2.0 Web Client for Google Calendar sync:
+1. Enable **both** **Google Calendar API** (`calendar-json.googleapis.com`) **and** **Gmail API** (`gmail.googleapis.com`) in the same Google Cloud project.
+   - *Why both?* Google Calendar (`sendUpdates=all`) emails external guests, but silently skips emailing the calendar organizer themselves. RustCal uses `gmail.send` to send instant booking alerts directly to your inbox without needing Resend or SMTP.
+2. Add Authorized Redirect URI: `https://meet.yourdomain.com/admin/google/callback`.
+3. Requested scopes: `calendar.events`, `calendar.readonly`, `gmail.send`, `userinfo.email`.
+4. Save the Client ID & Secret in `/admin/calendars?stage=sync-google`, connect your Google account, and verify delivery with **Send Test Email** under `/admin/calendars?stage=delivery`.
+
+### 2. Built-in Email Deliverability & Anti-Spam Hardening
+For all emails sent directly by RustCal (Gmail API, SMTP, Resend):
+- **Sender-domain `Message-ID`:** Generated explicitly as `<timestamp.rand@<sender-domain>>` so Docker container hostnames or `@localhost` never trigger spam filters.
+- **Standards-compliant iMIP MIME:** Calendar invites are formatted as `multipart/mixed` → `multipart/alternative` (`text/plain` + clean zero-tracker `text/html` + inline `text/calendar; method=REQUEST|CANCEL; charset=utf-8`) plus a downloadable `invite.ics` (`application/ics`).
+- **Domain-qualified RFC 5545 `UID`:** Booking `.ics` files use `UID:RC-...@<public-domain>` instead of an invalid TLD.
+- **Zero duplicate invites & proper `Reply-To`:** When Google Calendar (`sendUpdates=all`) already emailed the guest, Resend/SMTP do not send a conflicting second `.ics` invite to the guest (and owner alerts on the write-target calendar omit a conflicting duplicate `.ics`). Owner alerts set `Reply-To` to the guest; guest emails set `Reply-To` to the owner.
+
 ## Bot Protection (Cloudflare Turnstile)
 
 Guest slot booking (`POST /:slug/book`) includes built-in rate limiting, a honeypot, and HMAC form guards by default. To add **Cloudflare Turnstile** verification:
@@ -116,4 +148,7 @@ Guest slot booking (`POST /:slug/book`) includes built-in rate limiting, a honey
 SQLite runs in WAL mode. Back up safely with:
 ```bash
 sqlite3 /var/lib/rustcal/rustcal.db ".backup '/var/backups/rustcal-$(date +%F).db'"
+chmod 600 "/var/backups/rustcal-$(date +%F).db"
 ```
+
+> **Security note (secrets at rest):** `rustcal.db` stores admin passwords as Argon2id hashes and sessions/MCP tokens as SHA-256 hashes, but outbound provider credentials (Google OAuth refresh tokens, Resend/SMTP/Telegram/Turnstile secrets) are stored unencrypted in SQLite so the server can call those APIs. Keep backups at mode `0600` and encrypt them before uploading to off-host storage.
